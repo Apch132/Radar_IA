@@ -160,3 +160,11 @@ En pratique : respecter les décisions déjà prises, ne pas inventer de règle 
 ## Licence
 
 [MIT](LICENSE).
+
+---
+
+## Soutenir le projet
+
+Si Radar IA vous est utile, vous pouvez soutenir son développement en m'offrant une bière. Le soutien reste entièrement facultatif.
+
+[![Buy me a beer](https://img.shields.io/badge/Buy%20me%20a%20beer-Support-FFDD00?style=flat&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/apch132)
