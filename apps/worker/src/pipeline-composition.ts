@@ -18,6 +18,7 @@ import {
   type PipelineCycleResult,
   type PipelineOrchestrator,
 } from "@radar-ia/database";
+import { createEditorialBurstGuard } from "@radar-ia/shared";
 
 import type { WorkerDiscordHandle } from "./discord-runtime.js";
 import type { WorkerLogger } from "./logger.js";
@@ -93,6 +94,10 @@ export function buildPipelineRuntime(
 
   const matchingOrchestrator = createMatchingOrchestrator(prisma);
 
+  const editorialBurstGuard = createEditorialBurstGuard(
+    config.editorial.maxPublicationsPerCycle,
+  );
+
   let publicationOrchestrator:
     | ReturnType<typeof createPublicationOrchestrator>
     | undefined;
@@ -108,6 +113,11 @@ export function buildPipelineRuntime(
       resolveChannelId: createPublicationChannelResolver(config),
       guildId: config.discord.guildId,
       executionHolderId: `worker-pub:${process.pid}`,
+      editorialFreshnessMaxAgeMs: config.editorial.freshnessMaxAgeMs,
+      editorialMissingDatePolicy: config.editorial.missingDatePolicy,
+      // Burst cap is owned by the pipeline cycle (early check + drain).
+      // Do not share the same guard here — that would double-count successes.
+      enforceEditorialGate: true,
       logger,
     });
   }
@@ -143,6 +153,7 @@ export function buildPipelineRuntime(
     editorialFreshnessMaxAgeMs: config.editorial.freshnessMaxAgeMs,
     editorialMissingDatePolicy: config.editorial.missingDatePolicy,
     editorialMaxPublicationsPerCycle: config.editorial.maxPublicationsPerCycle,
+    editorialBurstGuard,
     logger: {
       warn: (message, detail) => logger.warn(message, detail),
       info: (message, detail) => logger.info(message, detail),

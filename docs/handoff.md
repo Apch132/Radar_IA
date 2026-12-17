@@ -10,11 +10,11 @@ Mémoire officielle et tableau de bord de pilotage.
 | ------------------------------ | ------------------------------------------------ |
 | **Projet**                     | Radar IA                                         |
 | **Version**                    | 1.0                                              |
-| **Statut**                     | v1.0 — Correctif 2 fiabilisation veille / publications |
-| **Module en cours**            | —                                                |
-| **Prochaine étape officielle** | — (aucune ouverte ; arbitration concepteur)      |
+| **Statut**                     | PR #2 — NO-GO revue indépendante ; correctifs P0/P1 en cours |
+| **Module en cours**            | Editorial safety (fraîcheur, gate Discord, deferrals) |
+| **Prochaine étape officielle** | Nouvelle revue indépendante avant déploiement    |
 | **Avancement global**          | 100 % roadmap 001–009 ; module 010 clôturé       |
-| **Dernière sync documentaire** | 2026-09-09 — README open source ; Validation hors dépôt |
+| **Dernière sync documentaire** | 2026-12-17 — PR #2 correctifs post-revue NO-GO   |
 
 
 ```
@@ -955,6 +955,20 @@ Voir **§9 Roadmap des versions** (tableau de pilotage officiel + critères de p
 # 32. Journal
 
 
+
+## 2026-12-17 — fix(editorial): PR #2 correctifs post-revue indépendante (NO-GO)
+
+- **Contexte** : revue indépendante du commit `80c078c` (PR #2) → **NO-GO avant déploiement**. Contournements résiduels : reprise Discord, Atom `updated` comme `published`, articles stranded par anti-rafale, fenêtre crash après envoi Discord.
+- **P0 chemins publication** : gate éditoriale centralisée (`editorial-publication-gate`) avant tout envoi Discord (init / enrich / resume / catch-up / admin). Distinction réparation technique vs nouveau contenu éditorial.
+- **P0 dates** : parseur Atom distingue `published` / `updated` / collecte ; fraîcheur déterministe sur `publishedAt` uniquement (pas LLM, pas collectedAt).
+- **P0 idempotence** : lease Discord après persist + retries ; réconciliation best-effort (pas de pretention exactly-once).
+- **P1 deferrals** : table `PublicationDeferral` + drain contrôlé ; report ≠ rejet définitif ; re-check fraîcheur avant émission.
+- **P1 matching** : tests incidents OpenAI (GPT-4.5 / Operator / GPT-4o / levées / historiques).
+- **P1 health** : heartbeats fonctionnels worker/bot (pas seulement process Node).
+- **P1 deps / Docker** : Node 26.15.1 images ; override Vite ; procédure redeploy `docs/Setup/EDITORIAL_SAFETY_AND_REDEPLOY.md` (dry-run neutralize, pas de purge).
+- **Interdits respectés** : pas de merge, pas de déploiement, pas de CI GitHub volontaire, pas de touch prod DB/Discord.
+- **SilverBullet** : handoff officiel = ce fichier (`docs/handoff.md`) ; pas d’instance SilverBullet dans le dépôt Cloud Agent — sync ici.
+- **SHA** : à renseigner après push final pour nouvelle revue indépendante.
 
 ## 2026-09-09 — docs: README public + purge Validation
 

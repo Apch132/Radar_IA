@@ -1,15 +1,25 @@
 import type { PrismaClient } from "@prisma/client";
 import {
   CHANNEL_HINT_TO_ROLE,
+  DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS,
+  DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE,
   PublicationContentError,
   buildEnrichmentPublicationContent,
   buildMainPublicationContent,
+  createEditorialBurstGuard,
   type BuildEnrichmentPublicationContentResult,
   type BuildMainPublicationContentResult,
+  type EditorialBurstGuardState,
+  type FreshnessMissingDatePolicy,
   type PublicationChannelHint,
   type PublicationChannelRole,
 } from "@radar-ia/shared";
 
+import {
+  evaluateEditorialGateForFolder,
+  noteEditorialPublicationSuccess,
+  type EditorialGateConfig,
+} from "./editorial-publication-gate.js";
 import { createNewsFolderRepository } from "./news-folder-repository.js";
 import type { NewsFolderRepository } from "./news-folder-repository.js";
 import {
@@ -82,6 +92,13 @@ export interface PublicationOrchestratorOptions {
   executionHolderId?: string;
   /** Lease duration for Discord I/O (default 120s). */
   executionLeaseMs?: number;
+  /** Editorial freshness window (ms). Defaults to 7 days. */
+  editorialFreshnessMaxAgeMs?: number;
+  editorialMissingDatePolicy?: FreshnessMissingDatePolicy;
+  /** Shared burst guard for this process (optional). */
+  editorialBurstGuard?: EditorialBurstGuardState;
+  /** When false, skip editorial gate (tests only). Default true. */
+  enforceEditorialGate?: boolean;
   /** Structured publication logs (no secrets). */
   logger?: {
     info?(message: string, detail?: Record<string, unknown>): void;
@@ -249,6 +266,19 @@ export function createPublicationOrchestrator(
     `pub:${process.pid}:${Math.random().toString(36).slice(2, 10)}`;
   const executionLeaseMs = options.executionLeaseMs ?? 120_000;
   const logger = options.logger;
+  const enforceEditorialGate = options.enforceEditorialGate !== false;
+  const burstGuard: EditorialBurstGuardState | undefined =
+    options.editorialBurstGuard ??
+    (enforceEditorialGate
+      ? createEditorialBurstGuard(DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE)
+      : undefined);
+  const editorialGateConfig: EditorialGateConfig = {
+    freshnessMaxAgeMs:
+      options.editorialFreshnessMaxAgeMs ?? DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS,
+    missingDatePolicy: options.editorialMissingDatePolicy ?? "reject",
+    now,
+    burstGuard,
+  };
 
   function logPublication(
     event: string,
@@ -730,23 +760,61 @@ export function createPublicationOrchestrator(
       });
     }
 
-    await releaseDiscordExecution(attempt.id);
-
+    // Persist Discord snowflake BEFORE releasing the execution lease so a crash
+    // between send and persist cannot leave a reserved attempt that re-sends.
     let publicationAfterMain: FolderPublicationRecord;
     try {
-      const persisted = await publicationRepository.recordMainPublicationSuccess(
-        {
+      let persisted: Awaited<
+        ReturnType<PublicationRepository["recordMainPublicationSuccess"]>
+      > | null = null;
+      let lastPersistError: unknown;
+      for (let attemptPersist = 0; attemptPersist < 3; attemptPersist += 1) {
+        try {
+          persisted = await publicationRepository.recordMainPublicationSuccess({
+            folderId,
+            guildId,
+            channelId,
+            mainMessageId: messageId,
+            threadId: null,
+            analysisAttemptId: input.analysisAttemptId,
+            attemptId: attempt.id,
+            durationMs: Math.max(0, now().getTime() - startedAt),
+          });
+          break;
+        } catch (persistError) {
+          lastPersistError = persistError;
+        }
+      }
+      if (persisted === null) {
+        logger?.warn?.("publication.persist_retry_exhausted", {
+          event: "publication.persist_retry_exhausted",
           folderId,
-          guildId,
-          channelId,
           mainMessageId: messageId,
-          threadId: null,
-          analysisAttemptId: input.analysisAttemptId,
-          attemptId: attempt.id,
-          durationMs: Math.max(0, now().getTime() - startedAt),
-        },
-      );
+          message:
+            lastPersistError instanceof Error
+              ? lastPersistError.message.slice(0, 160)
+              : "persist failed",
+        });
+        // Keep the execution lease — do not release — to block concurrent re-send.
+        return {
+          kind: "partial",
+          folderId,
+          mainMessageId: messageId,
+          pending: "thread",
+          publication: {
+            ...publicationAfterReserve,
+            channelId,
+            mainMessageId: messageId,
+            status: "partial",
+            hasMainPublication: true,
+          },
+          attempt,
+          errorCode: "persist_failed",
+          retryable: true,
+        };
+      }
       publicationAfterMain = persisted.publication;
+      await releaseDiscordExecution(attempt.id);
     } catch {
       return {
         kind: "partial",
@@ -1159,12 +1227,55 @@ export function createPublicationOrchestrator(
         return loaded.result;
       }
 
+      // Central editorial gate — last common step before new Discord content.
+      let gatedInput = input;
+      if (enforceEditorialGate) {
+        const operation =
+          input.decision === "enrich_thread_only" ? "enrich" : "publish";
+        const gate = await evaluateEditorialGateForFolder(
+          prisma,
+          folderId,
+          operation,
+          editorialGateConfig,
+        );
+        if (gate.action === "reject") {
+          logPublication("publication.skipped_duplicate", {
+            dossierId: folderId,
+            reason: "freshness_rejected",
+            decisionCode: gate.code,
+            decisionMethod,
+          });
+          return skipped({
+            reason: "freshness_rejected",
+            folderId,
+            errorCode: "hold",
+          });
+        }
+        if (gate.action === "defer") {
+          logPublication("publication.skipped_duplicate", {
+            dossierId: folderId,
+            reason: "burst_deferred",
+            decisionCode: gate.code,
+            decisionMethod,
+          });
+          return skipped({
+            reason: "burst_deferred",
+            folderId,
+            errorCode: "hold",
+          });
+        }
+        if (gate.usefulDate !== null && input.usefulDate === undefined) {
+          gatedInput = { ...input, usefulDate: gate.usefulDate };
+        }
+      }
+
       const result =
-        input.decision === "publish"
-          ? await runPublish(input, loaded.folder)
-          : await runEnrich(input, loaded.folder);
+        gatedInput.decision === "publish"
+          ? await runPublish(gatedInput, loaded.folder)
+          : await runEnrich(gatedInput, loaded.folder);
 
       if (result.kind === "succeeded" || result.kind === "enriched") {
+        noteEditorialPublicationSuccess(burstGuard);
         logPublication("publication.succeeded", {
           publicationId: result.publication.id,
           dossierId: folderId,
@@ -1172,6 +1283,8 @@ export function createPublicationOrchestrator(
           kind: result.kind,
         });
       } else if (result.kind === "partial") {
+        // Main message already on Discord — counts toward burst.
+        noteEditorialPublicationSuccess(burstGuard);
         logPublication("publication.retry_scheduled", {
           publicationId: result.publication.id,
           dossierId: folderId,
@@ -1205,6 +1318,8 @@ export function createPublicationOrchestrator(
     },
 
     async resume(folderId) {
+      // Technical repair only (create_thread). Freshness does not apply —
+      // the main message already exists on Discord.
       return resumePartial(requireNonEmpty(folderId, "folderId"));
     },
   };

@@ -97,8 +97,28 @@ describe("parseFeed", () => {
     expect(entry.summary).toBe("Atom summary");
     expect(entry.author).toBe("Bob Author");
     expect(entry.publishedAt?.toISOString()).toBe("2025-07-13T09:00:00.000Z");
+    expect(entry.updatedAt?.toISOString()).toBe("2025-07-13T12:00:00.000Z");
     expect(entry.categories).toEqual(["Models", "Research"]);
     expect(entry.content).toBe("<p>Atom body</p>");
+  });
+
+  it("does not promote Atom updated to publishedAt", () => {
+    const feed = parseFeed(`<?xml version="1.0"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Updated only</title>
+        <updated>2026-12-17T10:00:00Z</updated>
+        <entry>
+          <title>Historical entry touched recently</title>
+          <id>urn:uuid:hist-1</id>
+          <link href="https://example.com/hist"/>
+          <updated>2026-12-17T09:00:00Z</updated>
+          <summary>Old news, new touch</summary>
+        </entry>
+      </feed>`);
+
+    const entry = feed.items[0]!;
+    expect(entry.publishedAt).toBeNull();
+    expect(entry.updatedAt?.toISOString()).toBe("2026-12-17T09:00:00.000Z");
   });
 
   it("parses an empty RSS channel with no items", () => {

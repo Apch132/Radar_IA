@@ -83,6 +83,7 @@ export function normalizeArticle(
   const url = canonicalizeArticleUrl(item.link);
   const externalId = normalizeExternalId(item.id);
   const publishedAt = normalizeDate(item.publishedAt);
+  const updatedAt = normalizeDate(item.updatedAt);
   const author = normalizeOptionalText(item.author);
   const summary = normalizeOptionalText(item.summary);
   const content = normalizeOptionalText(item.content);
@@ -95,6 +96,7 @@ export function normalizeArticle(
     title,
     url,
     ...(publishedAt !== undefined ? { publishedAt } : {}),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
     ...(author !== undefined ? { author } : {}),
     ...(summary !== undefined ? { summary } : {}),
     ...(content !== undefined ? { content } : {}),

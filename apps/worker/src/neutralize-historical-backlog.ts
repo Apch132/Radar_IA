@@ -108,14 +108,24 @@ export async function neutralizeHistoricalBacklog(
     });
   }
 
+  const byCode: Record<string, number> = {};
+  const bySource: Record<string, number> = {};
+  for (const candidate of candidates) {
+    byCode[candidate.decisionCode] = (byCode[candidate.decisionCode] ?? 0) + 1;
+    bySource[candidate.sourceId] = (bySource[candidate.sourceId] ?? 0) + 1;
+  }
+
   write(
     JSON.stringify({
       event: dryRun
         ? "neutralize_backlog.dry_run"
         : "neutralize_backlog.execute",
       candidateCount: candidates.length,
+      byDecisionCode: byCode,
+      bySourceId: bySource,
       maxAgeMs,
       now: now.toISOString(),
+      note: "Non-destructive: writes MatchingDecision only; no deletes, no Discord, no volume reset. Idempotent when re-run (skips articles that already have decisions).",
     }),
   );
 

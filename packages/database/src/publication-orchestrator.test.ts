@@ -353,6 +353,8 @@ function createHarness(
       ...overrides.builders,
     },
     now: () => new Date("2026-07-16T21:30:00.000Z"),
+    // Unit tests inject doubles without article memberships; gate covered elsewhere.
+    enforceEditorialGate: false,
   });
 
   return {
@@ -796,5 +798,26 @@ describe("createPublicationOrchestrator", () => {
     if (result.kind !== "failed") return;
     expect(result.error).toBe("precondition_failed");
     expect(h.discord.sendMainMessage).not.toHaveBeenCalled();
+  });
+
+  it("crash window: Discord send OK but persist fails → partial + lease kept", async () => {
+    const h = createHarness({
+      publicationRepo: {
+        recordMainPublicationSuccess: vi.fn(async () => {
+          throw new Error("postgres unavailable");
+        }),
+      },
+    });
+
+    const result = await h.orchestrator.process(publishInput());
+
+    expect(result.kind).toBe("partial");
+    if (result.kind !== "partial") return;
+    expect(result.mainMessageId).toBe("msg_1");
+    expect(result.errorCode).toBe("persist_failed");
+    expect(result.retryable).toBe(true);
+    expect(h.discord.sendMainMessage).toHaveBeenCalledOnce();
+    // Lease must not be cleared — blocks concurrent re-send of the same main message.
+    expect(h.publicationRepository.clearExecutionLease).not.toHaveBeenCalled();
   });
 });

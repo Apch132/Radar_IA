@@ -11,8 +11,16 @@ export interface ParsedFeedItem {
   /** Short summary / description when present. */
   summary: string | null;
   author: string | null;
-  /** Publication date when parseable; otherwise null. */
+  /**
+   * Original publication date when parseable (RSS pubDate / Atom published).
+   * Never filled from Atom `updated` — that belongs in `updatedAt`.
+   */
   publishedAt: Date | null;
+  /**
+   * Feed item modification timestamp when distinct from publication
+   * (Atom `updated`, optional RSS extensions). Never proves editorial novelty.
+   */
+  updatedAt: Date | null;
   categories: string[];
   /** Full body / content:encoded / Atom content when present. */
   content: string | null;

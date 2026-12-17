@@ -249,6 +249,9 @@ async function buildDefaultReanalyze(
       resolveChannelId: createPublicationChannelResolver(cfg),
       guildId: cfg.discord.guildId,
       executionHolderId: `catch-up:${process.pid}`,
+      editorialFreshnessMaxAgeMs: cfg.editorial.freshnessMaxAgeMs,
+      editorialMissingDatePolicy: cfg.editorial.missingDatePolicy,
+      enforceEditorialGate: true,
     });
   }
 

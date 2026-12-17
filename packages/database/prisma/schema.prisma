@@ -129,10 +129,40 @@ model NewsFolder {
   analysisAttempts  AnalysisAttempt[]
   folderPublication    FolderPublication?
   publicationAttempts  PublicationAttempt[]
+  publicationDeferrals PublicationDeferral[]
 
   @@index([status])
   @@index([lastActivityAt])
   @@index([status, lastActivityAt])
+}
+
+/// Report temporaire de publication Discord (burst / Discord down).
+/// Distinct d'un rejet éditorial définitif (MatchingDecision freshness_*).
+/// Append-oriented : une ligne pending active par (folderId, kind).
+model PublicationDeferral {
+  id                   String   @id @default(cuid())
+  folderId             String
+  analysisAttemptId    String?
+  /// publish | enrich
+  kind                 String
+  /// editorial_burst_suspended | discord_unavailable | …
+  reason               String
+  /// pending | released | expired | cancelled
+  status               String   @default("pending")
+  triggerArticleId     String?
+  articlePublishedAt   DateTime?
+  nextAttemptAt        DateTime
+  expiresAt            DateTime
+  attempts             Int      @default(0)
+  lastDecisionCode     String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  folder NewsFolder @relation(fields: [folderId], references: [id], onDelete: Restrict)
+
+  @@index([status, nextAttemptAt])
+  @@index([folderId, status])
+  @@index([expiresAt])
 }
 
 /// Appartenance enrichissante article ↔ dossier (unicité active par article).

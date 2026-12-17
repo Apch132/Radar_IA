@@ -448,6 +448,7 @@ describe("008.1F bot adapter + orchestrator integration", () => {
       guildId: GUILD_ID,
       publicationRepository: repository,
       folderRepository: createFolderRepository(),
+      enforceEditorialGate: false,
     });
 
     const result = await orchestrator.process(publishInput());
@@ -475,6 +476,7 @@ describe("008.1F bot adapter + orchestrator integration", () => {
       guildId: GUILD_ID,
       publicationRepository: createTrackingRepository(),
       folderRepository: createFolderRepository(),
+      enforceEditorialGate: false,
     });
 
     const result = await orchestrator.process(publishInput());
@@ -501,6 +503,7 @@ describe("008.1F bot adapter + orchestrator integration", () => {
       guildId: GUILD_ID,
       publicationRepository: repository,
       folderRepository: createFolderRepository(),
+      enforceEditorialGate: false,
     });
 
     const published = await orchestrator.process(publishInput());
@@ -533,6 +536,7 @@ describe("008.1F bot adapter + orchestrator integration", () => {
       guildId: GUILD_ID,
       publicationRepository: repository,
       folderRepository: createFolderRepository(),
+      enforceEditorialGate: false,
     });
 
     await orchestrator.process(publishInput());

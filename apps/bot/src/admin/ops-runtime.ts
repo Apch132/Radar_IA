@@ -106,6 +106,9 @@ export function buildAdminOpsRuntime(
       resolveChannelId: createPublicationChannelResolver(config),
       guildId: config.discord.guildId,
       executionHolderId: `bot-pub:${process.pid}`,
+      editorialFreshnessMaxAgeMs: config.editorial.freshnessMaxAgeMs,
+      editorialMissingDatePolicy: config.editorial.missingDatePolicy,
+      enforceEditorialGate: true,
     });
   }
 
@@ -145,6 +148,9 @@ export function buildAdminOpsRuntime(
     heartbeatIntervalMs: config.worker.heartbeatIntervalMs,
     rawFeedRetentionPerSource: config.sources.rawFeedRetentionPerSource,
     rawFeedRetentionDays: config.sources.rawFeedRetentionDays,
+    editorialFreshnessMaxAgeMs: config.editorial.freshnessMaxAgeMs,
+    editorialMissingDatePolicy: config.editorial.missingDatePolicy,
+    editorialMaxPublicationsPerCycle: config.editorial.maxPublicationsPerCycle,
     logger: {
       warn: (message, detail) => {
         console.warn(`[admin-pipeline] ${message}`, detail ?? "");

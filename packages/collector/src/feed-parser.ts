@@ -113,6 +113,8 @@ function parseRssItem(raw: XmlValue): ParsedFeedItem {
       textOf(item["dc:creator"]) ??
       textOf(item.creator),
     publishedAt: parseDate(textOf(item.pubDate)),
+    // RSS 2.0 has no standard per-item updated; keep null (never invent).
+    updatedAt: null,
     categories: collectCategories(item.category),
     content: contentEncoded,
   };
@@ -142,14 +144,16 @@ function parseAtomEntry(raw: XmlValue): ParsedFeedItem {
   const summary = textOf(entry.summary);
   const content = textOf(entry.content);
 
+  // Atom: published and updated are distinct. Never promote updated → published
+  // (a recently-touched historical entry must not look like a new announcement).
   return {
     title: textOf(entry.title),
     link: pickAtomLink(entry.link),
     id: textOf(entry.id),
     summary,
     author: pickAtomAuthor(entry.author),
-    publishedAt:
-      parseDate(textOf(entry.published)) ?? parseDate(textOf(entry.updated)),
+    publishedAt: parseDate(textOf(entry.published)),
+    updatedAt: parseDate(textOf(entry.updated)),
     categories: collectAtomCategories(entry.category),
     content,
   };

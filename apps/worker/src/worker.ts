@@ -281,6 +281,9 @@ export async function startWorker(
     }
   }
 
+  // Initial functional heartbeat so Docker HEALTHCHECK passes during start_period.
+  writeRuntimeHealthHeartbeat(DEFAULT_WORKER_HEALTH_PATH);
+
   const scheduler = createCycleScheduler({
     initialDelayMs: config.worker.initialDelayMs,
     intervalMs: config.worker.cycleIntervalMs,

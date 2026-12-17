@@ -65,7 +65,9 @@ export type PublicationOrchestrationSkipReason =
   | "hold"
   | "reject_editorial"
   | "idempotent_hit"
-  | "folder_closed";
+  | "folder_closed"
+  | "freshness_rejected"
+  | "burst_deferred";
 
 /**
  * Résultat déterministe d’une commande de publication (gel 008.1A §19).

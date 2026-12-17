@@ -72,6 +72,7 @@ function item(overrides: Partial<ParsedFeedItem> = {}): ParsedFeedItem {
     summary: null,
     author: null,
     publishedAt: null,
+    updatedAt: null,
     categories: [],
     content: null,
     ...overrides,

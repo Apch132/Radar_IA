@@ -599,6 +599,7 @@ export function createPipeline(options: {
     publicationRepository: repository,
     folderRepository,
     now: () => new Date("2026-07-16T21:30:00.000Z"),
+    enforceEditorialGate: false,
   });
 
   return { prisma, repository, discord, orchestrator };

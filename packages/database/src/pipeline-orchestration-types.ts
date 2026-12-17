@@ -212,7 +212,9 @@ export interface PipelineParsedFeedItem {
   readonly id?: string;
   readonly title?: string;
   readonly link?: string;
+  /** Original publication date (ISO). Never collection time. */
   readonly publishedAt?: string;
+  /** Feed modification date (ISO). Never proves novelty alone. */
   readonly updatedAt?: string;
   readonly author?: string;
   readonly summary?: string;
