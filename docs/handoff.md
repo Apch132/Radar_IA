@@ -968,7 +968,7 @@ Voir **§9 Roadmap des versions** (tableau de pilotage officiel + critères de p
 - **P1 deps / Docker** : Node 26.15.1 images ; override Vite ; procédure redeploy `docs/Setup/EDITORIAL_SAFETY_AND_REDEPLOY.md` (dry-run neutralize, pas de purge).
 - **Interdits respectés** : pas de merge, pas de déploiement, pas de CI GitHub volontaire, pas de touch prod DB/Discord.
 - **SilverBullet** : handoff officiel = ce fichier (`docs/handoff.md`) ; pas d’instance SilverBullet dans le dépôt Cloud Agent — sync ici.
-- **SHA** : à renseigner après push final pour nouvelle revue indépendante.
+- **SHA soumis à nouvelle revue indépendante** : `50f7bfe4017e8b9bfa3a86f66756f5302df510d3` (branche `cursor/editorial-freshness-guard-c54d`, PR #2).
 
 ## 2026-09-09 — docs: README public + purge Validation
 
