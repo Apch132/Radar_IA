@@ -38,6 +38,10 @@ describe("createConfig", () => {
     expect(config.worker.lockTtlMs).toBe(5 * 60_000);
     expect(config.worker.heartbeatIntervalMs).toBe(30_000);
     expect(config.worker.holderPrefix).toBe("worker");
+    expect(config.editorial.freshnessMaxAgeMs).toBe(168 * 60 * 60_000);
+    expect(config.editorial.missingDatePolicy).toBe("reject");
+    expect(config.editorial.maxPublicationsPerCycle).toBe(5);
+    expect(config.editorial.publicationEnabled).toBe(true);
   });
 
   it("parses worker and sources overrides", () => {
@@ -50,6 +54,10 @@ describe("createConfig", () => {
       PIPELINE_LOCK_TTL_MS: "60000",
       PIPELINE_HEARTBEAT_INTERVAL_MS: "5000",
       WORKER_HOLDER_PREFIX: "w",
+      EDITORIAL_FRESHNESS_MAX_AGE_HOURS: "72",
+      EDITORIAL_MISSING_DATE_POLICY: "allow",
+      EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE: "10",
+      EDITORIAL_PUBLICATION_ENABLED: "false",
     });
     expect(config.sources.registryPath).toBe(
       resolve(findMonorepoRoot(), "config/alt.json"),
@@ -60,6 +68,10 @@ describe("createConfig", () => {
     expect(config.worker.lockTtlMs).toBe(60_000);
     expect(config.worker.heartbeatIntervalMs).toBe(5_000);
     expect(config.worker.holderPrefix).toBe("w");
+    expect(config.editorial.freshnessMaxAgeMs).toBe(72 * 60 * 60_000);
+    expect(config.editorial.missingDatePolicy).toBe("allow");
+    expect(config.editorial.maxPublicationsPerCycle).toBe(10);
+    expect(config.editorial.publicationEnabled).toBe(false);
   });
 
   it("resolves SOURCES_REGISTRY_PATH from monorepo root even when cwd is apps/bot", () => {

@@ -141,6 +141,24 @@ function createLockPrismaDouble() {
         },
       ),
     },
+    analysisAttempt: {
+      findUnique: vi.fn(async ({ where }: { where: { id: string } }) => ({
+        id: where.id,
+        folderId: "fld_1",
+        publicationDecision: "publish",
+        aggregateFingerprint: "fp",
+        proposal: {
+          summary: "Deferred item",
+          classification: { primaryCategory: "model_release" },
+          editorialProposal: {
+            publishWorthiness: "medium",
+            suggestedChannelRole: "veille_pertinente",
+          },
+        },
+        proposalOrigin: "deterministic_fallback",
+        backendScoring: { composite: 75 },
+      })),
+    },
     __runs: runs,
     __getLock: () => ({ ...lock }),
   };
@@ -328,6 +346,13 @@ function createPublicationRepoDouble(
     findActiveAttemptByIdempotencyKey: vi.fn(async () => null),
     listRetryableAttempts: vi.fn(async () => []),
     listPublicationsNeedingResume: vi.fn(async () => needing),
+    claimExecution: vi.fn(async () => null),
+    markDiscordSendInFlight: vi.fn(async () => null),
+    markDiscordSendObserved: vi.fn(async () => null),
+    listUncertainAttempts: vi.fn(async () => []),
+    claimUncertainReconcile: vi.fn(async () => null),
+    countSuccessfulEditorialEmissionsSince: vi.fn(async () => 0),
+    clearExecutionLease: vi.fn(async () => null),
   } as unknown as PublicationRepository;
 }
 
@@ -559,6 +584,20 @@ function createHarness(options: {
     now: () => new Date(nowMs),
   };
 
+  const deferralRepo = {
+    upsertPending: vi.fn(async (input: { folderId: string }) => ({
+      id: "def_1",
+      folderId: input.folderId,
+      status: "pending",
+    })),
+    expireOverdue: vi.fn(async () => 0),
+    listDuePending: vi.fn(async () => []),
+    markReleased: vi.fn(async (id: string) => ({ id, status: "released" })),
+    markExpired: vi.fn(async (id: string) => ({ id, status: "expired" })),
+    cancelPendingForFolder: vi.fn(async () => 0),
+    countPending: vi.fn(async () => 0),
+  };
+
   const orchestrator = createPipelineOrchestrator(prisma as never, {
     loadSourceRegistry: async () =>
       options.registry ?? {
@@ -571,6 +610,7 @@ function createHarness(options: {
     articleRepository,
     folderRepository,
     publicationRepository,
+    publicationDeferralRepository: deferralRepo as never,
     matchingOrchestrator: { process: matchingProcess },
     analysisOrchestrator: { process: analysisProcess },
     publicationOrchestrator: {
@@ -1337,5 +1377,636 @@ describe("pipeline helpers", () => {
     expect(candidates).toHaveLength(1);
     expect(candidates[0]!.id).toBe("fld_open");
     expect(candidates[0]!.fingerprint.canonicalUrls.length).toBeGreaterThan(0);
+  });
+
+  it("rejects historical articles before matching/analysis/publication", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "hist-1",
+            title: "Introducing GPT-4.5",
+            url: "https://openai.com/index/introducing-gpt-4-5",
+            publishedAt: "2025-02-27T00:00:00.000Z",
+            summary: "OpenAI launches GPT-4.5.",
+            content: "Historical announcement.",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    const result = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.articles.created).toBe(1);
+    expect(result.articles.freshnessRejected).toBe(1);
+    expect(result.editorial.freshnessRejected).toBe(1);
+    expect(result.matching.create_dossier).toBe(0);
+    expect(result.analysis.analyzed).toBe(0);
+    expect(result.publication.published).toBe(0);
+    expect(h.matchingProcess).not.toHaveBeenCalled();
+    expect(h.analysisProcess).not.toHaveBeenCalled();
+    expect(h.publicationProcess).not.toHaveBeenCalled();
+    expect(h.folderRepository.recordDecision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        issue: "ambiguous_no_action",
+        motiveCodes: ["freshness_stale"],
+        reevaluable: false,
+      }),
+    );
+    expect(result.errors.some((e) => e.code === "freshness_stale")).toBe(true);
+  });
+
+  it("rejects recently-updated historical articles (updated_only)", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "hist-upd",
+            title: "OpenAI funding round",
+            url: "https://openai.com/index/old-funding",
+            publishedAt: "2024-01-15T00:00:00.000Z",
+            updatedAt: "2026-07-16T11:00:00.000Z",
+            summary: "Old funding news touched recently.",
+            content: "Body",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    const result = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.articles.freshnessRejected).toBe(1);
+    expect(h.folderRepository.recordDecision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        motiveCodes: ["freshness_updated_only"],
+      }),
+    );
+    expect(h.publicationProcess).not.toHaveBeenCalled();
+  });
+
+  it("rejects articles without a reliable publishedAt", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "no-date",
+            title: "Undated OpenAI note",
+            url: "https://openai.com/index/undated",
+            summary: "No date",
+            content: "Body",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    const result = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.articles.missingDate).toBe(1);
+    expect(result.editorial.missingDate).toBe(1);
+    expect(h.publicationProcess).not.toHaveBeenCalled();
+  });
+
+  it("still publishes a recent article about an older model name", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "recent-old-model",
+            title: "GPT-4o retired from Operator",
+            url: "https://openai.com/index/operator-gpt4o",
+            publishedAt: "2026-07-15T10:00:00.000Z",
+            summary: "Recent news about an older model.",
+            content: "OpenAI updates Operator.",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    const result = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.editorial.freshnessOk).toBe(1);
+    expect(result.matching.create_dossier).toBe(1);
+    expect(result.publication.published).toBe(1);
+    expect(h.publicationProcess.mock.calls[0]![0]).toMatchObject({
+      usefulDate: new Date("2026-07-15T10:00:00.000Z"),
+    });
+  });
+
+  it("blocks abnormal publication bursts and preserves state", async () => {
+    const secondArticle = {
+      sourceId: SOURCE_A.id,
+      sourceTier: SOURCE_A.tier,
+      externalId: "ext-2",
+      title: "Second announcement",
+      url: "https://example.com/second",
+      publishedAt: "2026-07-16T11:00:00.000Z",
+      summary: "Second",
+      content: "Second body",
+      categories: ["ai"],
+      feedFormat: "rss",
+    };
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "ext-1",
+            title: "OpenAI releases GPT-5",
+            url: "https://example.com/gpt-5",
+            publishedAt: "2026-07-16T10:00:00.000Z",
+            summary: "GPT-5 is out",
+            content: "OpenAI launches GPT-5 model.",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+          secondArticle,
+        ],
+        rejected: [],
+      })),
+    });
+
+    // Cap at 1 successful Discord publication per cycle.
+    const deferralRepo = {
+      upsertPending: vi.fn(async (input: { folderId: string }) => ({
+        id: "def_burst",
+        folderId: input.folderId,
+        status: "pending",
+      })),
+      expireOverdue: vi.fn(async () => 0),
+      listDuePending: vi.fn(async () => []),
+      markReleased: vi.fn(async (id: string) => ({ id })),
+      markExpired: vi.fn(async (id: string) => ({ id })),
+      cancelPendingForFolder: vi.fn(async () => 0),
+      countPending: vi.fn(async () => 1),
+    };
+    const orchestrator = createPipelineOrchestrator(h.prisma as never, {
+      loadSourceRegistry: async () => ({ sources: [SOURCE_A] }),
+      collector: { collect: h.collect },
+      normalizeFeedArticles: h.normalizeFeedArticles,
+      lockRepository: h.lockRepository,
+      rawFeedRepository: h.rawFeedRepository,
+      articleRepository: h.articleRepository,
+      folderRepository: h.folderRepository,
+      publicationRepository: h.publicationRepository,
+      publicationDeferralRepository: deferralRepo as never,
+      matchingOrchestrator: { process: h.matchingProcess },
+      analysisOrchestrator: { process: h.analysisProcess },
+      publicationOrchestrator: {
+        process: h.publicationProcess,
+        resume: h.publicationResume,
+      },
+      isDiscordAvailable: () => true,
+      clock: { now: () => new Date("2026-07-16T12:00:00.000Z") },
+      editorialMaxPublicationsPerCycle: 1,
+      heartbeatIntervalMs: 60_000,
+      lockTtlMs: 5 * 60_000,
+    });
+
+    const result = await orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.publication.published).toBe(1);
+    expect(result.publication.blocked).toBe(1);
+    expect(result.editorial.burstBlocked).toBe(1);
+    expect(result.errors.some((e) => e.code === "editorial_burst_suspended")).toBe(
+      true,
+    );
+    expect(h.publicationProcess).toHaveBeenCalledTimes(1);
+    expect(deferralRepo.upsertPending).toHaveBeenCalled();
+  });
+
+  it("persists a deferral when Discord is unavailable so it can be drained later", async () => {
+    const deferralRepo = {
+      upsertPending: vi.fn(async (input: { folderId: string }) => ({
+        id: "def_discord",
+        folderId: input.folderId,
+        status: "pending",
+      })),
+      expireOverdue: vi.fn(async () => 0),
+      listDuePending: vi.fn(async () => []),
+      markReleased: vi.fn(async (id: string) => ({ id })),
+      markExpired: vi.fn(async (id: string) => ({ id })),
+      cancelPendingForFolder: vi.fn(async () => 0),
+      countPending: vi.fn(async () => 1),
+    };
+    const h = createHarness({ isDiscordAvailable: () => false });
+    // Replace deferral repo by rebuilding — harness already has one; call cycle
+    // through a dedicated orchestrator with our spy.
+    const orchestrator = createPipelineOrchestrator(h.prisma as never, {
+      loadSourceRegistry: async () => ({ sources: [SOURCE_A] }),
+      collector: { collect: h.collect },
+      normalizeFeedArticles: h.normalizeFeedArticles,
+      lockRepository: h.lockRepository,
+      rawFeedRepository: h.rawFeedRepository,
+      articleRepository: h.articleRepository,
+      folderRepository: h.folderRepository,
+      publicationRepository: h.publicationRepository,
+      publicationDeferralRepository: deferralRepo as never,
+      matchingOrchestrator: { process: h.matchingProcess },
+      analysisOrchestrator: { process: h.analysisProcess },
+      publicationOrchestrator: {
+        process: h.publicationProcess,
+        resume: h.publicationResume,
+      },
+      isDiscordAvailable: () => false,
+      clock: { now: () => new Date("2026-07-16T12:00:00.000Z") },
+      heartbeatIntervalMs: 60_000,
+      lockTtlMs: 5 * 60_000,
+    });
+
+    const result = await orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+    expect(result.publication.deferred).toBeGreaterThanOrEqual(1);
+    expect(deferralRepo.upsertPending).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "discord_unavailable" }),
+    );
+    expect(h.publicationProcess).not.toHaveBeenCalled();
+  });
+
+  it("persists freshness rejection so restart does not re-analyze", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "hist-restart",
+            title: "Old OpenAI post",
+            url: "https://openai.com/old",
+            publishedAt: "2025-01-01T00:00:00.000Z",
+            summary: "Old",
+            content: "Old",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    await h.orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(h.folderRepository.recordDecision).toHaveBeenCalledOnce();
+
+    h.folderRepository.hasMatchingDecisionForArticle = vi.fn(async () => true);
+    const second = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+    // Second cycle: article is unchanged → not re-queued; decision persists.
+    expect(second.articles.unchanged).toBe(1);
+    expect(second.matching.create_dossier).toBe(0);
+    expect(second.analysis.analyzed).toBe(0);
+    expect(h.matchingProcess).not.toHaveBeenCalled();
+    expect(h.analysisProcess).not.toHaveBeenCalled();
+    expect(h.publicationProcess).not.toHaveBeenCalled();
+  });
+
+  it("drains a due deferral and releases it after successful publish", async () => {
+    const dueDeferral = {
+      id: "def_due",
+      folderId: "fld_1",
+      analysisAttemptId: "aa_1",
+      kind: "publish",
+      reason: "editorial_burst_suspended",
+      status: "pending",
+      triggerArticleId: "art_1",
+      articlePublishedAt: new Date("2026-07-16T10:00:00.000Z"),
+      nextAttemptAt: new Date("2026-07-16T11:00:00.000Z"),
+      expiresAt: new Date("2026-07-23T12:00:00.000Z"),
+      attempts: 0,
+      lastDecisionCode: "editorial_burst_suspended",
+      createdAt: new Date("2026-07-16T11:00:00.000Z"),
+      updatedAt: new Date("2026-07-16T11:00:00.000Z"),
+    };
+    const deferralRepo = {
+      upsertPending: vi.fn(async (input: { folderId: string }) => ({
+        id: "def_new",
+        folderId: input.folderId,
+        status: "pending",
+      })),
+      expireOverdue: vi.fn(async () => 0),
+      listDuePending: vi.fn(async () => [dueDeferral]),
+      markReleased: vi.fn(async (id: string) => ({ id, status: "released" })),
+      markExpired: vi.fn(async (id: string) => ({ id, status: "expired" })),
+      cancelPendingForFolder: vi.fn(async () => 0),
+      countPending: vi.fn(async () => 0),
+    };
+    const h = createHarness({
+      normalize: vi.fn(() => ({ articles: [], rejected: [] })),
+    });
+    const prisma = {
+      ...h.prisma,
+      analysisAttempt: {
+        findUnique: vi.fn(async () => ({
+          id: "aa_1",
+          folderId: "fld_1",
+          publicationDecision: "publish",
+          aggregateFingerprint: "fp",
+          proposal: {
+            summary: "Deferred GPT-5 publish",
+            classification: { primaryCategory: "model_release" },
+            editorialProposal: {
+              publishWorthiness: "medium",
+              suggestedChannelRole: "veille_pertinente",
+            },
+          },
+          proposalOrigin: "deterministic_fallback",
+          backendScoring: { composite: 75 },
+        })),
+      },
+    };
+    const publicationProcess = vi.fn(async () => ({
+      kind: "succeeded" as const,
+      folderId: "fld_1",
+      publication: {
+        id: "pub_1",
+        folderId: "fld_1",
+        status: "main_published",
+        hasMainPublication: true,
+      },
+      attempt: { id: "pa_1" },
+      mainMessageId: "msg_1",
+      threadId: "thr_1",
+    }));
+    const orchestrator = createPipelineOrchestrator(prisma as never, {
+      loadSourceRegistry: async () => ({ sources: [SOURCE_A] }),
+      collector: { collect: h.collect },
+      normalizeFeedArticles: h.normalizeFeedArticles,
+      lockRepository: h.lockRepository,
+      rawFeedRepository: h.rawFeedRepository,
+      articleRepository: h.articleRepository,
+      folderRepository: h.folderRepository,
+      publicationRepository: h.publicationRepository,
+      publicationDeferralRepository: deferralRepo as never,
+      matchingOrchestrator: { process: h.matchingProcess },
+      analysisOrchestrator: { process: h.analysisProcess },
+      publicationOrchestrator: {
+        process: publicationProcess,
+        resume: h.publicationResume,
+      },
+      isDiscordAvailable: () => true,
+      clock: { now: () => new Date("2026-07-16T12:00:00.000Z") },
+      editorialMaxPublicationsPerCycle: 5,
+      heartbeatIntervalMs: 60_000,
+      lockTtlMs: 5 * 60_000,
+    });
+
+    const result = await orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+    expect(deferralRepo.listDuePending).toHaveBeenCalled();
+    expect(publicationProcess).toHaveBeenCalled();
+    expect(deferralRepo.markReleased).toHaveBeenCalledWith("def_due");
+    expect(result.publication.published).toBeGreaterThanOrEqual(1);
+  });
+
+  it("resets the burst budget across successive cycles on the same orchestrator", async () => {
+    const allArticles = Array.from({ length: 12 }, (_, i) => ({
+      sourceId: SOURCE_A.id,
+      sourceTier: SOURCE_A.tier,
+      externalId: `ext-${i}`,
+      title: `Fresh AI news ${i}`,
+      url: `https://example.com/n-${i}`,
+      publishedAt: "2026-07-16T10:00:00.000Z",
+      summary: `Summary ${i}`,
+      content: `Content ${i}`,
+      categories: ["ai"],
+      feedFormat: "rss" as const,
+    }));
+
+    let ingestOnce = true;
+    const deferrals: Array<Record<string, unknown>> = [];
+    const deferralRepo = {
+      upsertPending: vi.fn(async (input: Record<string, unknown>) => {
+        const row = {
+          id: `def_${deferrals.length}`,
+          status: "pending",
+          attempts: 0,
+          createdAt: new Date("2026-07-16T12:00:00.000Z"),
+          updatedAt: new Date("2026-07-16T12:00:00.000Z"),
+          expiresAt: new Date("2026-07-23T12:00:00.000Z"),
+          ...input,
+        };
+        deferrals.push(row);
+        return row;
+      }),
+      expireOverdue: vi.fn(async () => 0),
+      listDuePending: vi.fn(async (now: Date, take = 50) =>
+        deferrals
+          .filter(
+            (d) =>
+              d.status === "pending" &&
+              (d.nextAttemptAt as Date).getTime() <= now.getTime() &&
+              (d.expiresAt as Date).getTime() > now.getTime(),
+          )
+          .slice(0, take),
+      ),
+      markReleased: vi.fn(async (id: string) => {
+        const row = deferrals.find((d) => d.id === id);
+        if (row) row.status = "released";
+        return { id, status: "released" };
+      }),
+      markExpired: vi.fn(async (id: string) => {
+        const row = deferrals.find((d) => d.id === id);
+        if (row) row.status = "expired";
+        return { id, status: "expired" };
+      }),
+      cancelPendingForFolder: vi.fn(async () => 0),
+      countPending: vi.fn(async () =>
+        deferrals.filter((d) => d.status === "pending").length,
+      ),
+    };
+
+    let folderSeq = 0;
+    let nowMs = Date.parse("2026-07-16T12:00:00.000Z");
+    const publicationProcess = vi.fn(async (input: { folderId: string }) => ({
+      kind: "succeeded" as const,
+      folderId: input.folderId,
+      mainMessageId: `msg_${input.folderId}`,
+      threadId: `thr_${input.folderId}`,
+      publication: { id: `pub_${input.folderId}` } as never,
+      attempt: null,
+      channelRole: "VEILLE_PERTINENTE" as const,
+    }));
+
+    const h = createHarness();
+    h.articleRepository.saveNormalizedArticle = vi.fn(async (item) => {
+      const row = articleRow({
+        id: `art_${item.externalId}`,
+        externalId: item.externalId,
+        title: item.title,
+        url: item.url,
+        publishedAt: new Date(String(item.publishedAt)),
+      });
+      return { outcome: "created" as const, article: row as never };
+    });
+    h.matchingProcess.mockImplementation(async () => {
+      folderSeq += 1;
+      return matchingResult("create_dossier", `fld_${folderSeq}`);
+    });
+    h.analysisProcess.mockImplementation(async (input) =>
+      analysisResult({ folderId: input.folderId ?? `fld_${folderSeq}` }),
+    );
+
+    const { createEditorialBurstGuard } = await import("@radar-ia/shared");
+    const burstGuard = createEditorialBurstGuard(5);
+
+    const orchestrator = createPipelineOrchestrator(h.prisma as never, {
+      loadSourceRegistry: async () => ({ sources: [SOURCE_A] }),
+      collector: { collect: vi.fn(async (source) => updatedCollect(source)) },
+      normalizeFeedArticles: vi.fn(() => {
+        if (!ingestOnce) {
+          return { articles: [], rejected: [] };
+        }
+        ingestOnce = false;
+        return { articles: allArticles, rejected: [] };
+      }),
+      lockRepository: h.lockRepository,
+      rawFeedRepository: h.rawFeedRepository,
+      articleRepository: h.articleRepository,
+      folderRepository: h.folderRepository,
+      publicationRepository: h.publicationRepository,
+      publicationDeferralRepository: deferralRepo as never,
+      matchingOrchestrator: { process: h.matchingProcess },
+      analysisOrchestrator: { process: h.analysisProcess },
+      publicationOrchestrator: {
+        process: publicationProcess,
+        resume: h.publicationResume,
+      },
+      isDiscordAvailable: () => true,
+      editorialBurstGuard: burstGuard,
+      editorialMaxPublicationsPerCycle: 5,
+      clock: { now: () => new Date(nowMs) },
+      heartbeatIntervalMs: 60_000,
+      lockTtlMs: 5 * 60_000,
+    });
+
+    const c1 = await orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(c1.publication.published).toBe(5);
+    expect(c1.publication.deferred).toBe(7);
+    expect(publicationProcess).toHaveBeenCalledTimes(5);
+
+    nowMs += 60_000;
+    const c2 = await orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(c2.publication.published).toBe(5);
+    expect(publicationProcess).toHaveBeenCalledTimes(10);
+
+    nowMs += 60_000;
+    const c3 = await orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(c3.publication.published).toBe(2);
+    expect(publicationProcess).toHaveBeenCalledTimes(12);
+
+    nowMs += 60_000;
+    const c4 = await orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(c4.publication.published).toBe(0);
+    expect(publicationProcess).toHaveBeenCalledTimes(12);
+  });
+
+  it("expires a deferred publication that became stale before drain", async () => {
+    const staleDeferral = {
+      id: "def_stale",
+      folderId: "fld_stale",
+      analysisAttemptId: "aa_stale",
+      kind: "publish",
+      reason: "editorial_burst_suspended",
+      status: "pending",
+      triggerArticleId: "art_stale",
+      articlePublishedAt: new Date("2025-01-01T00:00:00.000Z"),
+      nextAttemptAt: new Date("2026-07-16T11:00:00.000Z"),
+      expiresAt: new Date("2026-07-23T12:00:00.000Z"),
+      attempts: 1,
+      lastDecisionCode: "editorial_burst_suspended",
+      createdAt: new Date("2026-07-10T11:00:00.000Z"),
+      updatedAt: new Date("2026-07-10T11:00:00.000Z"),
+    };
+    const deferralRepo = {
+      upsertPending: vi.fn(async () => ({ id: "x", status: "pending" })),
+      expireOverdue: vi.fn(async () => 0),
+      listDuePending: vi.fn(async () => [staleDeferral]),
+      markReleased: vi.fn(async (id: string) => ({ id })),
+      markExpired: vi.fn(async (id: string, code?: string) => ({
+        id,
+        status: "expired",
+        lastDecisionCode: code,
+      })),
+      cancelPendingForFolder: vi.fn(async () => 0),
+      countPending: vi.fn(async () => 0),
+    };
+    const h = createHarness({
+      normalize: vi.fn(() => ({ articles: [], rejected: [] })),
+    });
+    const publicationProcess = vi.fn();
+    const orchestrator = createPipelineOrchestrator(h.prisma as never, {
+      loadSourceRegistry: async () => ({ sources: [SOURCE_A] }),
+      collector: { collect: h.collect },
+      normalizeFeedArticles: h.normalizeFeedArticles,
+      lockRepository: h.lockRepository,
+      rawFeedRepository: h.rawFeedRepository,
+      articleRepository: h.articleRepository,
+      folderRepository: h.folderRepository,
+      publicationRepository: h.publicationRepository,
+      publicationDeferralRepository: deferralRepo as never,
+      matchingOrchestrator: { process: h.matchingProcess },
+      analysisOrchestrator: { process: h.analysisProcess },
+      publicationOrchestrator: {
+        process: publicationProcess,
+        resume: h.publicationResume,
+      },
+      isDiscordAvailable: () => true,
+      clock: { now: () => new Date("2026-07-16T12:00:00.000Z") },
+      editorialFreshnessMaxAgeMs: 7 * 24 * 60 * 60_000,
+      editorialMaxPublicationsPerCycle: 5,
+      heartbeatIntervalMs: 60_000,
+      lockTtlMs: 5 * 60_000,
+    });
+
+    const result = await orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+    expect(deferralRepo.markExpired).toHaveBeenCalledWith(
+      "def_stale",
+      expect.stringMatching(/^freshness_/),
+    );
+    expect(publicationProcess).not.toHaveBeenCalled();
+    expect(result.editorial.freshnessRejected).toBeGreaterThanOrEqual(1);
   });
 });

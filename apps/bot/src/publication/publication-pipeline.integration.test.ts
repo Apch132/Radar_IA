@@ -344,7 +344,9 @@ function createTrackingRepository(): PublicationRepository & {
         .find(
           (a) =>
             a.idempotencyKey === key &&
-            (a.status === "reserved" || a.status === "succeeded"),
+            (a.status === "reserved" ||
+              a.status === "uncertain" ||
+              a.status === "succeeded"),
         ) ?? null,
     ),
     listRetryableAttempts: vi.fn(async () => []),
@@ -366,6 +368,46 @@ function createTrackingRepository(): PublicationRepository & {
       existing.executionLeaseExpiresAt = new Date(Date.now() + leaseMs);
       return { ...existing };
     }),
+    markDiscordSendInFlight: vi.fn(async ({ attemptId, holderId }) => {
+      const existing = attempts.find((row) => row.id === attemptId);
+      if (existing === undefined || existing.status !== "reserved") {
+        return null;
+      }
+      if (existing.executionHolderId !== holderId) {
+        return null;
+      }
+      if (
+        existing.executionLeaseExpiresAt != null &&
+        existing.executionLeaseExpiresAt.getTime() <= Date.now()
+      ) {
+        return null;
+      }
+      existing.status = "uncertain";
+      existing.retryable = true;
+      return { ...existing };
+    }),
+    markDiscordSendObserved: vi.fn(
+      async ({ attemptId, holderId, discordMessageId, discordThreadId }) => {
+        const existing = attempts.find((row) => row.id === attemptId);
+        if (existing === undefined) return null;
+        if (
+          existing.executionHolderId != null &&
+          existing.executionHolderId !== holderId
+        ) {
+          return null;
+        }
+        existing.status = "uncertain";
+        if (discordMessageId) existing.discordMessageId = discordMessageId;
+        if (discordThreadId) existing.discordThreadId = discordThreadId;
+        existing.executionHolderId = holderId;
+        return { ...existing };
+      },
+    ),
+    listUncertainAttempts: vi.fn(async () =>
+      attempts.filter((a) => a.status === "uncertain"),
+    ),
+    claimUncertainReconcile: vi.fn(async () => null),
+    countSuccessfulEditorialEmissionsSince: vi.fn(async () => 0),
     clearExecutionLease: vi.fn(async ({ attemptId, holderId }) => {
       const existing = attempts.find((row) => row.id === attemptId);
       if (existing === undefined) return null;
@@ -448,6 +490,7 @@ describe("008.1F bot adapter + orchestrator integration", () => {
       guildId: GUILD_ID,
       publicationRepository: repository,
       folderRepository: createFolderRepository(),
+      enforceEditorialGate: false,
     });
 
     const result = await orchestrator.process(publishInput());
@@ -475,6 +518,7 @@ describe("008.1F bot adapter + orchestrator integration", () => {
       guildId: GUILD_ID,
       publicationRepository: createTrackingRepository(),
       folderRepository: createFolderRepository(),
+      enforceEditorialGate: false,
     });
 
     const result = await orchestrator.process(publishInput());
@@ -501,6 +545,7 @@ describe("008.1F bot adapter + orchestrator integration", () => {
       guildId: GUILD_ID,
       publicationRepository: repository,
       folderRepository: createFolderRepository(),
+      enforceEditorialGate: false,
     });
 
     const published = await orchestrator.process(publishInput());
@@ -533,6 +578,7 @@ describe("008.1F bot adapter + orchestrator integration", () => {
       guildId: GUILD_ID,
       publicationRepository: repository,
       folderRepository: createFolderRepository(),
+      enforceEditorialGate: false,
     });
 
     await orchestrator.process(publishInput());

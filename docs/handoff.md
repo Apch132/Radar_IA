@@ -10,11 +10,11 @@ Mémoire officielle et tableau de bord de pilotage.
 | ------------------------------ | ------------------------------------------------ |
 | **Projet**                     | Radar IA                                         |
 | **Version**                    | 1.0                                              |
-| **Statut**                     | v1.0 — Correctif 2 fiabilisation veille / publications |
-| **Module en cours**            | —                                                |
-| **Prochaine étape officielle** | — (aucune ouverte ; arbitration concepteur)      |
+| **Statut**                     | PR #2 — validation finale locale OK ; GO merge / Phase A–B en attente |
+| **Module en cours**            | Editorial safety — clôture PR #2                 |
+| **Prochaine étape officielle** | Autorisation merge → Phase A/B (kill switch OFF) ; Phase C séparée |
 | **Avancement global**          | 100 % roadmap 001–009 ; module 010 clôturé       |
-| **Dernière sync documentaire** | 2026-09-09 — README open source ; Validation hors dépôt |
+| **Dernière sync documentaire** | 2026-12-17 — PR #2 validation finale             |
 
 
 ```
@@ -955,6 +955,50 @@ Voir **§9 Roadmap des versions** (tableau de pilotage officiel + critères de p
 # 32. Journal
 
 
+
+## 2026-12-17 — validate(editorial): PR #2 validation finale avant redéploiement
+
+- **Contexte** : GO conditionnel sur tip `f636947` pour validations finales (pas encore merge/deploy/Phase C).
+- **P0 atomicité** : `markDiscordSendInFlight` = `updateMany` conditionnel `reserved` + holder + lease non expirée → `uncertain` ; déjà uncertain / mauvais holder / lease expirée → deny Discord. Tests concurrence PG réels (une seule victoire ; refuse lease expirée).
+- **P1 burst** : outcomes `needs_reconcile` comptent dans le budget ; seed catch-up depuis DB (`succeeded`+`uncertain`, fenêtre 15 min) ; restriction opérationnelle : arrêter le worker avant catch-up `--execute` (budgets mémoire non partagés).
+- **Kill switch** : test PG + orchestrateur réel + Discord simulé — publish/enrich/resume bloqués ; réactivation simulée OK.
+- **Migrations** : DB isolée `radar_ia_mig_validation` — 7 migrations pré-PR + seed legacy → 3 migrations PR ; données conservées ; `PublicationDeferral` + enum `uncertain` + unicité active OK.
+- **Docs** : procédure 3 phases A/B/C + réconciliation manuelle uncertain sans snowflake dans `EDITORIAL_SAFETY_AND_REDEPLOY.md`.
+- **Tests locaux** : typecheck/build OK ; database 226 (dont 7 PG) ; worker 32 ; shared 58 ; config 23 ; analysis 139 ; collector 158 ; bot 38 ; api 4. **Aucun** test échoué/ignoré dans ces suites.
+- **SHA soumis à validation finale / autorisation de merge** : tip `69ad6c4` / code `49c2c74` (branche `cursor/editorial-freshness-guard-c54d`, PR #2). **Pas de merge/deploy** sans GO explicite.
+
+## 2026-12-17 — fix(editorial): PR #2 4e passe (risques résiduels post-3e)
+
+- **Contexte** : après tip `721a2b0` / code `2f7dc88`, deux risques restants (revue) : (P0) réponse Discord perdue / PG KO avant `markDiscordSendObserved` → tentative encore `reserved` réessayable ; (P1) catch-up sans budget anti-rafale.
+- **P0** : `markDiscordSendInFlight` **avant** tout I/O Discord créateur (main / thread / enrich) ; si PG indisponible → aucun appel Discord ; timeout / unavailable / unknown → `needs_reconcile` (pas `recordFailure` / pas clear lease) ; échecs définis (`missing_permission`, `rate_limited`) → failure retryable ou non.
+- **P1** : catch-up crée le même plafond `EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE`, le partage avec l’orchestrateur publication, et **casse** la boucle execute dès saturation (test unitaire).
+- **Tests** : database integration + unit (lost response, PG down before Discord, ambiguous unavailable, catch-up burst) ; worker catch-up burst ; typecheck/build OK.
+- **SHA code 4e passe** : `44d87a2` (branche `cursor/editorial-freshness-guard-c54d`, PR #2). Tip docs = HEAD de la branche.
+
+## 2026-12-17 — fix(editorial): PR #2 3e passe (NO-GO sur `b3df82a`)
+
+- **Contexte** : 2e revue indépendante tip `b3df82a` → **NO-GO**. Anomalies : burst saturé à vie du process ; fraîcheur enrich sur primary ; reclaim lease same-holder → re-send ; deferrals expirés jamais transitionnés ; pas de vrai mode sans publication.
+- **P0 burst** : `resetEditorialBurstGuard` en tête de chaque `runCycle` ; seed DB anti-rafale restart ; une seule source de comptage pipeline ; test 12 articles / 4 cycles même instance (5+5+2+0).
+- **P0 enrich fraîcheur** : gate sur `triggerArticleId` (appartenance dossier persistée) ; enrich sans trigger → refus ; old dossier + new article OK ; recent dossier + old article KO.
+- **P0 réconciliation** : statut `uncertain` ; `markDiscordSendObserved` dès acceptation Discord ; `claimExecution` refuse uncertain + refuse same-holder live lease ; `claimUncertainReconcile` ; tests PG réels.
+- **P1 deferrals** : `expireOverdue` avant list/count ; nextAttemptAt reporté hors cycle courant ; upsert ne remplace pas un article plus récent.
+- **P1 kill switch** : `EDITORIAL_PUBLICATION_ENABLED` (défaut true) ; defer (pas rejet définitif) ; bloque aussi resume technique en redeploy.
+- **Docs** : procédure 13 étapes corrigée (source .env, BACKUP_DIR unique, gzip -t, npm/prisma via `node:26.15.1`, `--force-recreate`, kill switch).
+- **Tests** : database 216 (dont 2 PG) ; shared 58 ; typecheck/build OK. Migrations appliquées sur PG 16 local.
+- **SHA soumis à nouvelle revue indépendante** : `2f7dc88` (branche `cursor/editorial-freshness-guard-c54d`, PR #2).
+
+## 2026-12-17 — fix(editorial): PR #2 correctifs post-revue indépendante (NO-GO)
+
+- **Contexte** : revue indépendante du commit `80c078c` (PR #2) → **NO-GO avant déploiement**. Contournements résiduels : reprise Discord, Atom `updated` comme `published`, articles stranded par anti-rafale, fenêtre crash après envoi Discord.
+- **P0 chemins publication** : gate éditoriale centralisée (`editorial-publication-gate`) avant tout envoi Discord (init / enrich / resume / catch-up / admin). Distinction réparation technique vs nouveau contenu éditorial.
+- **P0 dates** : parseur Atom distingue `published` / `updated` / collecte ; fraîcheur déterministe sur `publishedAt` uniquement (pas LLM, pas collectedAt).
+- **P0 idempotence** : lease Discord après persist + retries ; réconciliation best-effort (pas de pretention exactly-once).
+- **P1 deferrals** : table `PublicationDeferral` + drain contrôlé ; report ≠ rejet définitif ; re-check fraîcheur avant émission.
+- **P1 matching** : tests incidents OpenAI (GPT-4.5 / Operator / GPT-4o / levées / historiques).
+- **P1 health** : heartbeats fonctionnels worker/bot (pas seulement process Node).
+- **P1 deps / Docker** : Node 26.15.1 images ; override Vite ; procédure redeploy `docs/Setup/EDITORIAL_SAFETY_AND_REDEPLOY.md` (dry-run neutralize, pas de purge).
+- **Interdits respectés** : pas de merge, pas de déploiement, pas de CI GitHub volontaire, pas de touch prod DB/Discord.
+- **SilverBullet** : handoff officiel = ce fichier (`docs/handoff.md`) ; pas d’instance SilverBullet dans le dépôt Cloud Agent — sync ici.
 
 ## 2026-09-09 — docs: README public + purge Validation
 

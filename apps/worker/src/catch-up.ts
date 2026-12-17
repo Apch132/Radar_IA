@@ -10,7 +10,16 @@ import {
   createPublicationOrchestrator,
   createPublicationRepository,
 } from "@radar-ia/database";
+import {
+  createEditorialBurstGuard,
+  evaluateArticleFreshness,
+  evaluateBurstGuard,
+  seedEditorialBurstGuard,
+} from "@radar-ia/shared";
 import { Client, GatewayIntentBits } from "discord.js";
+
+/** Window used to seed catch-up burst from durable DB (aligned with worker). */
+const CATCH_UP_BURST_SEED_WINDOW_MS = 15 * 60_000;
 
 export const CATCH_UP_SOURCE_IDS = [
   "cursor-blog",
@@ -70,6 +79,11 @@ export type RunCatchUpOptions = {
   readonly write?: (line: string) => void;
   /** Injection point for tests / custom orchestration. */
   readonly reanalyze?: (folderId: string) => Promise<void>;
+  /**
+   * Optional shared burst guard (tests / custom runners). When omitted on
+   * execute, catch-up creates one from EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE.
+   */
+  readonly editorialBurstGuard?: ReturnType<typeof createEditorialBurstGuard>;
 };
 
 function date(value: Date | string | undefined): Date | undefined {
@@ -87,6 +101,9 @@ function date(value: Date | string | undefined): Date | undefined {
  * Bounded catch-up for priority official sources.
  * Default mode is dry-run. Execute re-runs analysis (+ publish path) for folders
  * without a main Discord message in the configured window.
+ *
+ * Freshness is always enforced (LLM cannot bypass). Articles outside
+ * EDITORIAL_FRESHNESS_MAX_AGE_HOURS are excluded. Prefer passing --since.
  */
 export async function runCatchUp(
   options: RunCatchUpOptions = {},
@@ -102,6 +119,10 @@ export async function runCatchUp(
   const until = date(options.until);
   const dryRun = options.dryRun ?? options.execute !== true;
   const write = options.write ?? console.log;
+  const now = new Date();
+  const freshnessFloor = new Date(
+    now.getTime() - cfg.editorial.freshnessMaxAgeMs,
+  );
 
   const folders = await prisma.newsFolder.findMany({
     where: {
@@ -134,6 +155,20 @@ export async function runCatchUp(
       if (until && article.publishedAt && article.publishedAt > until) {
         continue;
       }
+      // Always enforce editorial freshness — never publish historical backlog.
+      const freshness = evaluateArticleFreshness({
+        publishedAt: article.publishedAt,
+        now,
+        maxAgeMs: cfg.editorial.freshnessMaxAgeMs,
+        missingDatePolicy: cfg.editorial.missingDatePolicy,
+      });
+      if (!freshness.ok) {
+        continue;
+      }
+      // When --since is omitted, still bound by the freshness floor.
+      if (!since && article.publishedAt && article.publishedAt < freshnessFloor) {
+        continue;
+      }
       candidates.push({
         articleId: article.id,
         sourceId: article.sourceId,
@@ -163,17 +198,64 @@ export async function runCatchUp(
   }
 
   if (options.execute === true) {
+    // Same per-run budget as the worker cycle — catch-up must not flood Discord.
+    // Budgets are in-process; seed from durable recent succeeded+uncertain so a
+    // catch-up run after worker activity (or a previous catch-up) cannot ignore
+    // emissions already consumed. Operational rule: stop the worker before
+    // `--execute` catch-up when both would publish concurrently.
+    const editorialBurstGuard =
+      options.editorialBurstGuard ??
+      createEditorialBurstGuard(cfg.editorial.maxPublicationsPerCycle);
+    if (options.editorialBurstGuard === undefined) {
+      try {
+        const publicationRepository = createPublicationRepository(
+          prisma as never,
+        );
+        const since = new Date(Date.now() - CATCH_UP_BURST_SEED_WINDOW_MS);
+        const recent =
+          await publicationRepository.countSuccessfulEditorialEmissionsSince(
+            since,
+          );
+        seedEditorialBurstGuard(editorialBurstGuard, recent);
+        if (recent > 0) {
+          write(
+            JSON.stringify({
+              event: "catch_up.burst_seeded",
+              recentSuccessfulPublications: recent,
+              publicationsThisCycle: editorialBurstGuard.publicationsThisCycle,
+              maxPublicationsPerCycle:
+                editorialBurstGuard.maxPublicationsPerCycle,
+            }),
+          );
+        }
+      } catch {
+        // Test doubles may omit countSuccessfulEditorialEmissionsSince.
+      }
+    }
     const reanalyze =
       options.reanalyze ??
-      (await buildDefaultReanalyze(cfg, prisma as never));
+      (await buildDefaultReanalyze(cfg, prisma as never, editorialBurstGuard));
     const uniqueFolders = [...new Set(candidates.map((c) => c.folderId))];
     write(
       JSON.stringify({
         event: "catch_up.execute",
         folderCount: uniqueFolders.length,
+        maxPublicationsPerCycle: editorialBurstGuard.maxPublicationsPerCycle,
+        publicationsThisCycle: editorialBurstGuard.publicationsThisCycle,
       }),
     );
     for (const folderId of uniqueFolders) {
+      if (!evaluateBurstGuard(editorialBurstGuard).ok) {
+        write(
+          JSON.stringify({
+            event: "catch_up.burst_suspended",
+            folderId,
+            maxPublicationsPerCycle: editorialBurstGuard.maxPublicationsPerCycle,
+            publicationsThisCycle: editorialBurstGuard.publicationsThisCycle,
+          }),
+        );
+        break;
+      }
       await reanalyze(folderId);
       write(
         JSON.stringify({
@@ -194,6 +276,7 @@ export async function runCatchUp(
 async function buildDefaultReanalyze(
   cfg: Config,
   prisma: ReturnType<typeof createPrismaClient>,
+  editorialBurstGuard: ReturnType<typeof createEditorialBurstGuard>,
 ): Promise<(folderId: string) => Promise<void>> {
   const ollamaClient = createOllamaAnalysisClient({
     config: {
@@ -227,6 +310,11 @@ async function buildDefaultReanalyze(
       resolveChannelId: createPublicationChannelResolver(cfg),
       guildId: cfg.discord.guildId,
       executionHolderId: `catch-up:${process.pid}`,
+      editorialFreshnessMaxAgeMs: cfg.editorial.freshnessMaxAgeMs,
+      editorialMissingDatePolicy: cfg.editorial.missingDatePolicy,
+      editorialPublicationEnabled: cfg.editorial.publicationEnabled,
+      editorialBurstGuard,
+      enforceEditorialGate: true,
     });
   }
 
@@ -246,12 +334,21 @@ async function buildDefaultReanalyze(
         (result.publicationDecision === "publish" ||
           result.publicationDecision === "enrich_thread_only")
       ) {
+        const triggerArticleId =
+          (
+            await prisma.newsFolderArticle.findFirst({
+              where: { folderId },
+              orderBy: { attachedAt: "desc" },
+              select: { articleId: true },
+            })
+          )?.articleId ?? null;
         await publicationOrchestrator.process({
           folderId,
           decision: result.publicationDecision,
           analysisAttemptId: result.attemptId,
           channelHint: result.channelHint,
           aggregateFingerprint: result.aggregateFingerprint,
+          triggerArticleId,
           validatedContent: result.analysis?.proposal
             ? {
                 summary: result.analysis.proposal.summary,

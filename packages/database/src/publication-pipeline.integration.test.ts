@@ -169,15 +169,15 @@ describe("008.1F publication pipeline integration", () => {
     expect(discord.calls.sendMainMessage).toBe(1);
   });
 
-  it("reprise via resume(): partial → create_thread → succeeded", async () => {
+  it("reprise via resume(): definite rate-limit on thread → retry → succeeded", async () => {
     const { orchestrator, discord, repository } = createPipeline({
       discord: {
         startThread: vi
           .fn()
           .mockRejectedValueOnce(
             new DiscordPublicationPortError(
-              "discord_timeout",
-              "timeout",
+              "discord_rate_limited",
+              "slow down",
               { retryable: true },
             ),
           )
@@ -187,6 +187,10 @@ describe("008.1F publication pipeline integration", () => {
 
     const partial = await orchestrator.process(publishInput());
     expect(partial.kind).toBe("partial");
+    if (partial.kind === "partial") {
+      expect(partial.errorCode).toBe("discord_rate_limited");
+      expect(partial.retryable).toBe(true);
+    }
 
     const resumed = await orchestrator.resume(FOLDER_ID);
 
@@ -199,6 +203,33 @@ describe("008.1F publication pipeline integration", () => {
     const stored = await repository.getPublicationByFolder(FOLDER_ID);
     expect(stored?.status).toBe("main_published");
     expect(stored?.threadId).toBe("thr_resumed");
+  });
+
+  it("ambiguous thread timeout → partial uncertain, resume does not re-create", async () => {
+    const { orchestrator, discord } = createPipeline({
+      discord: {
+        startThread: vi.fn(async () => {
+          throw new DiscordPublicationPortError(
+            "discord_timeout",
+            "timeout",
+            { retryable: true },
+          );
+        }),
+      },
+    });
+
+    const partial = await orchestrator.process(publishInput());
+    expect(partial.kind).toBe("partial");
+    if (partial.kind === "partial") {
+      expect(partial.errorCode).toBe("discord_timeout");
+      expect(partial.retryable).toBe(false);
+    }
+    expect(discord.startThread).toHaveBeenCalledTimes(1);
+
+    const resumed = await orchestrator.resume(FOLDER_ID);
+    expect(resumed.kind).toBe("partial");
+    // Must not call Discord again — lost response may already have created the thread.
+    expect(discord.startThread).toHaveBeenCalledTimes(1);
   });
 
   it("publication déjà existante: second publish → idempotent_hit, pas de Discord", async () => {
@@ -256,8 +287,8 @@ describe("008.1F publication pipeline integration", () => {
     expect(prisma.__publications).toHaveLength(0);
   });
 
-  it("erreur retryable: discord_unavailable → failed retryable", async () => {
-    const { orchestrator, repository } = createPipeline({
+  it("erreur ambiguë: discord_unavailable → needs_reconcile (pas de re-send)", async () => {
+    const { orchestrator, repository, prisma } = createPipeline({
       discord: {
         sendMainMessage: vi.fn(async () => {
           throw new DiscordPublicationPortError(
@@ -270,14 +301,17 @@ describe("008.1F publication pipeline integration", () => {
 
     const result = await orchestrator.process(publishInput());
 
-    expect(result.kind).toBe("failed");
-    if (result.kind !== "failed") return;
-    expect(result.error).toBe("discord_unavailable");
-    expect(result.retryable).toBe(true);
+    expect(result.kind).toBe("skipped");
+    if (result.kind !== "skipped") return;
+    expect(result.reason).toBe("needs_reconcile");
+    expect(result.errorCode).toBe("discord_unavailable");
 
     const stored = await repository.getPublicationByFolder(FOLDER_ID);
-    expect(stored?.status).toBe("failed");
-    expect(stored?.lastErrorCode).toBe("discord_unavailable");
+    // Folder stays pending — never mark failed for an ambiguous send.
+    expect(stored?.status).toBe("pending");
+    expect(
+      prisma.__attempts.some((a) => a.status === "uncertain"),
+    ).toBe(true);
   });
 
   it("erreur terminale: missing_permission → failed non-retryable", async () => {
@@ -371,7 +405,43 @@ describe("008.1F publication pipeline integration", () => {
     expect(pipeline.discord.calls.sendMainMessage).toBe(1);
   });
 
-  it("reprise après redémarrage: nouvel orchestrateur + même store → resume", async () => {
+  it("reprise après redémarrage: rate-limit défini → nouvel orchestrateur resume", async () => {
+    const prisma = createPrismaDouble();
+    const first = createPipeline({
+      prisma,
+      discord: {
+        startThread: vi.fn(async () => {
+          throw new DiscordPublicationPortError(
+            "discord_rate_limited",
+            "slow",
+            { retryable: true },
+          );
+        }),
+      },
+    });
+
+    const partial = await first.orchestrator.process(publishInput());
+    expect(partial.kind).toBe("partial");
+    if (partial.kind === "partial") {
+      expect(partial.errorCode).toBe("discord_rate_limited");
+    }
+
+    // Simulate process restart: new orchestrator, same persistence
+    const restarted = createPipeline({ prisma });
+    const resumed = await restarted.orchestrator.resume(FOLDER_ID);
+
+    expect(resumed.kind).toBe("succeeded");
+    if (resumed.kind !== "succeeded") return;
+    expect(resumed.mainMessageId).toBe("msg_main_1");
+    expect(resumed.threadId).toBe("thr_1");
+    expect(restarted.discord.calls.sendMainMessage).toBe(0);
+    expect(restarted.discord.calls.startThread).toBe(1);
+
+    const stored = await restarted.repository.getPublicationByFolder(FOLDER_ID);
+    expect(stored?.status).toBe("main_published");
+  });
+
+  it("reprise après redémarrage: unavailable ambiguë → pas de re-create thread", async () => {
     const prisma = createPrismaDouble();
     const first = createPipeline({
       prisma,
@@ -388,19 +458,11 @@ describe("008.1F publication pipeline integration", () => {
     const partial = await first.orchestrator.process(publishInput());
     expect(partial.kind).toBe("partial");
 
-    // Simulate process restart: new orchestrator, same persistence
     const restarted = createPipeline({ prisma });
     const resumed = await restarted.orchestrator.resume(FOLDER_ID);
-
-    expect(resumed.kind).toBe("succeeded");
-    if (resumed.kind !== "succeeded") return;
-    expect(resumed.mainMessageId).toBe("msg_main_1");
-    expect(resumed.threadId).toBe("thr_1");
+    expect(resumed.kind).toBe("partial");
+    expect(restarted.discord.calls.startThread).toBe(0);
     expect(restarted.discord.calls.sendMainMessage).toBe(0);
-    expect(restarted.discord.calls.startThread).toBe(1);
-
-    const stored = await restarted.repository.getPublicationByFolder(FOLDER_ID);
-    expect(stored?.status).toBe("main_published");
   });
 
   it("cohérence repository ↔ orchestrateur ↔ port (ordre + snowflakes)", async () => {

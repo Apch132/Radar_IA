@@ -268,6 +268,29 @@ export type {
 } from "./admin-ops-types.js";
 
 export {
+  evaluateEditorialPublicationGate,
+  evaluateEditorialGateForFolder,
+  loadFolderArticleDates,
+  noteEditorialPublicationSuccess,
+  selectPrimaryArticleForFreshness,
+} from "./editorial-publication-gate.js";
+export type {
+  EditorialGateConfig,
+  EditorialGateRejectCode,
+  EditorialGateResult,
+  EditorialPublicationOperation,
+  FolderArticleDateRow,
+} from "./editorial-publication-gate.js";
+
+export { createPublicationDeferralRepository } from "./publication-deferral-repository.js";
+export type {
+  DeferralKind,
+  DeferralStatus,
+  PublicationDeferralRepository,
+  UpsertDeferralInput,
+} from "./publication-deferral-repository.js";
+
+export {
   PipelineOrchestrationError,
   SOURCE_BACKOFF_DELAYS_MS,
   DEFAULT_PIPELINE_LOCK_TTL_MS,
@@ -279,6 +302,7 @@ export {
 export type {
   PipelineAnalysisCounters,
   PipelineArticleCounters,
+  PipelineEditorialCounters,
   PipelineArticleNormalizer,
   PipelineClock,
   PipelineCollectResult,

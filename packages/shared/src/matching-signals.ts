@@ -561,7 +561,11 @@ export function compareFingerprints(
       !isMetadataFactKey(fact.key) && !known.has(normalizeToken(fact.key)),
   );
 
+  const hasTemporalProximity = favorable.includes("temporal_proximity");
+
   // URL-only / category-only / temporal-only are insufficient alone (gel §5.3).
+  // Org/product alone must not attach distinct events: require version and/or
+  // temporal proximity so historical items cannot enrich unrelated dossiers.
   const strongCore =
     sameUrl ||
     (sameEntities && sameNature && sameVersion) ||
@@ -569,9 +573,9 @@ export function compareFingerprints(
     (sameEntities && sameVersion && sameProduct);
 
   const mediumCore =
-    (sameEntities && sameNature) ||
+    (sameEntities && sameNature && (sameVersion || hasTemporalProximity)) ||
     (sameEntities && sameVersion) ||
-    (sameProduct && sameNature && favorable.includes("temporal_proximity")) ||
+    (sameProduct && sameNature && hasTemporalProximity) ||
     (sameUrl && !blockingConflict);
 
   let confidence: FingerprintComparison["confidence"] = "none";

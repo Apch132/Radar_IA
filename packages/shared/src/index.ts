@@ -86,3 +86,34 @@ export {
   buildMainPublicationContent,
   buildEnrichmentPublicationContent,
 } from "./publication-discord-content.js";
+
+export {
+  DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS,
+  DEFAULT_EDITORIAL_FUTURE_SKEW_MS,
+  FRESHNESS_REJECTION_MOTIVE_CODES,
+  evaluateArticleFreshness,
+  isFreshnessRejectionCode,
+  type EditorialFreshnessInput,
+  type EditorialFreshnessResult,
+  type FreshnessDecisionCode,
+  type FreshnessMissingDatePolicy,
+} from "./editorial-freshness.js";
+
+export {
+  DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE,
+  createEditorialBurstGuard,
+  evaluateBurstGuard,
+  recordSuccessfulPublication,
+  resetEditorialBurstGuard,
+  seedEditorialBurstGuard,
+  tryConsumeBurstSlot,
+  type BurstGuardDecision,
+  type BurstGuardDecisionCode,
+  type EditorialBurstGuardState,
+} from "./editorial-burst-guard.js";
+
+export {
+  DEFAULT_BOT_HEALTH_PATH,
+  DEFAULT_WORKER_HEALTH_PATH,
+  writeRuntimeHealthHeartbeat,
+} from "./runtime-health.js";

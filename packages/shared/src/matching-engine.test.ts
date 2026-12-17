@@ -356,6 +356,136 @@ describe("createMatchingEngine", () => {
     expect(first).toEqual(second);
   });
 
+  it("keeps OpenAI GPT-4.5 historical announcement distinct from a recent GPT-5 dossier", () => {
+    const gpt5 = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "Introducing GPT-5",
+      url: "https://openai.com/index/introducing-gpt-5",
+      publishedAt: "2026-12-10T10:00:00.000Z",
+      summary: "OpenAI launches GPT-5.",
+    });
+    const existing = folderFromArticle("fld_gpt5", gpt5);
+
+    const gpt45 = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "Introducing GPT-4.5",
+      url: "https://openai.com/index/introducing-gpt-4-5",
+      publishedAt: "2025-02-27T10:00:00.000Z",
+      summary: "OpenAI launches GPT-4.5.",
+    });
+
+    const result = engine.evaluate(gpt45, [existing]);
+    expect(result.issue).toBe("create_dossier");
+    expect(result.unfavorableSignals).toContain("different_version");
+  });
+
+  it("does not attach Operator GPT-4o retirement to an unrelated ChatGPT Enterprise dossier", () => {
+    const enterprise = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "Introducing ChatGPT Enterprise",
+      url: "https://openai.com/blog/chatgpt-enterprise",
+      publishedAt: "2026-12-01T10:00:00.000Z",
+      summary: "OpenAI launches ChatGPT Enterprise.",
+    });
+    const existing = folderFromArticle("fld_ent", enterprise);
+
+    const operator = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "GPT-4o retired from Operator",
+      url: "https://openai.com/index/operator-gpt4o",
+      publishedAt: "2026-12-15T10:00:00.000Z",
+      summary: "OpenAI updates Operator model lineup.",
+    });
+
+    const result = engine.evaluate(operator, [existing]);
+    expect(result.issue).not.toBe("attach_enrich");
+  });
+
+  it("does not enrich a dossier from a historical article sharing only org+nature", () => {
+    const recent = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "OpenAI launches GPT-5",
+      url: "https://openai.com/index/gpt-5",
+      publishedAt: "2026-12-10T10:00:00.000Z",
+      summary: "OpenAI launches GPT-5.",
+    });
+    const existing = folderFromArticle("fld_gpt5", recent);
+
+    const historical = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "OpenAI launches ChatGPT Enterprise",
+      url: "https://openai.com/blog/chatgpt-enterprise",
+      publishedAt: "2023-08-28T10:00:00.000Z",
+      summary: "OpenAI launches ChatGPT Enterprise for businesses.",
+    });
+
+    const result = engine.evaluate(historical, [existing]);
+
+    // Org + launch nature alone (no shared version, no temporal proximity)
+    // must not attach/enrich distinct events.
+    expect(result.issue).not.toBe("attach_enrich");
+    expect(["create_dossier", "ambiguous_no_action", "duplicate_editorial"]).toContain(
+      result.issue,
+    );
+  });
+
+  it("keeps a historical OpenAI funding round distinct from a recent product launch", () => {
+    const launch = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "Introducing GPT-5",
+      url: "https://openai.com/index/introducing-gpt-5",
+      publishedAt: "2026-12-10T10:00:00.000Z",
+      summary: "OpenAI launches GPT-5.",
+    });
+    const existing = folderFromArticle("fld_gpt5", launch);
+
+    const funding = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "OpenAI announces $6.6 billion funding round",
+      url: "https://openai.com/blog/openai-announces-funding",
+      publishedAt: "2024-10-02T10:00:00.000Z",
+      summary: "OpenAI raises a new funding round.",
+    });
+
+    const result = engine.evaluate(funding, [existing]);
+    expect(result.issue).not.toBe("attach_enrich");
+    expect(["create_dossier", "ambiguous_no_action", "duplicate_editorial"]).toContain(
+      result.issue,
+    );
+  });
+
+  it("still creates a dossier for a genuine new OpenAI announcement", () => {
+    const older = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "Introducing GPT-4o",
+      url: "https://openai.com/index/gpt-4o",
+      publishedAt: "2026-11-01T10:00:00.000Z",
+      summary: "OpenAI launches GPT-4o.",
+    });
+    const existing = folderFromArticle("fld_4o", older);
+
+    const newer = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "Introducing GPT-5.1",
+      url: "https://openai.com/index/introducing-gpt-5-1",
+      publishedAt: "2026-12-16T10:00:00.000Z",
+      summary: "OpenAI launches GPT-5.1 with improved reasoning.",
+    });
+
+    const result = engine.evaluate(newer, [existing]);
+    expect(result.issue).toBe("create_dossier");
+  });
+
   it("treats incompatible announcement natures as a blocking conflict", () => {
     const hiringish: MatchingCandidateFolder = {
       id: "fld_hire",

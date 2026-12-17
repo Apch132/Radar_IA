@@ -1,11 +1,26 @@
 import type { NormalizedArticle } from "@prisma/client";
 import type { PrismaClient } from "@prisma/client";
 import {
+  createEditorialBurstGuard,
+  DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS,
+  DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE,
+  evaluateArticleFreshness,
+  evaluateBurstGuard,
   extractEventFingerprint,
+  recordSuccessfulPublication,
+  resetEditorialBurstGuard,
+  seedEditorialBurstGuard,
+  type EditorialBurstGuardState,
+  type FreshnessMissingDatePolicy,
   type MatchingArticleInput,
   type MatchingCandidateFolder,
   type MatchingSourceTier,
 } from "@radar-ia/shared";
+
+import {
+  createPublicationDeferralRepository,
+  type PublicationDeferralRepository,
+} from "./publication-deferral-repository.js";
 
 import {
   createPipelineLockRepository,
@@ -50,6 +65,7 @@ import {
   type PipelineCycleRejectionCode,
   type PipelineCycleResult,
   type PipelineCycleSummary,
+  type PipelineEditorialCounters,
   type PipelineIncrementalCollector,
   type PipelineLogger,
   type PipelineMatchingCounters,
@@ -95,6 +111,27 @@ export interface PipelineOrchestratorOptions {
   backoffScheduleMs?: readonly number[];
   rawFeedRetentionPerSource?: number;
   rawFeedRetentionDays?: number;
+  /** Max age of original publishedAt for analysis/Discord (ms). */
+  editorialFreshnessMaxAgeMs?: number;
+  /** reject (default) or allow when publishedAt is missing. */
+  editorialMissingDatePolicy?: FreshnessMissingDatePolicy;
+  /** Cap Discord publish+enrich actions per cycle. */
+  editorialMaxPublicationsPerCycle?: number;
+  /** Shared burst guard (optional — created if omitted). Reset every cycle. */
+  editorialBurstGuard?: EditorialBurstGuardState;
+  publicationDeferralRepository?: PublicationDeferralRepository;
+  /** How long a burst/discord deferral remains eligible (ms). Default 7 days. */
+  editorialDeferralTtlMs?: number;
+  /**
+   * Global editorial Discord kill switch. When false, defer Discord I/O
+   * (do not permanently reject). Default true.
+   */
+  editorialPublicationEnabled?: boolean;
+  /**
+   * Window used to seed the burst budget from durable DB successes after restart.
+   * Defaults to 15 minutes.
+   */
+  editorialBurstSeedWindowMs?: number;
   logger?: PipelineLogger;
   /** Optional heartbeat scheduler (defaults to setInterval). */
   setHeartbeatInterval?: (
@@ -124,6 +161,9 @@ function emptyArticleCounters(): PipelineArticleCounters {
     created: 0,
     updated: 0,
     unchanged: 0,
+    freshnessRejected: 0,
+    missingDate: 0,
+    duplicates: 0,
   };
 }
 
@@ -155,6 +195,17 @@ function emptyPublicationCounters(): PipelinePublicationCounters {
     skipped: 0,
     failed: 0,
     deferred: 0,
+    blocked: 0,
+  };
+}
+
+function emptyEditorialCounters(): PipelineEditorialCounters {
+  return {
+    freshnessOk: 0,
+    freshnessRejected: 0,
+    missingDate: 0,
+    burstBlocked: 0,
+    backlogRemainingEstimate: 0,
   };
 }
 
@@ -296,6 +347,8 @@ export async function loadMatchingCandidateFolders(
 
 function analysisToPublicationInput(
   analysis: import("./analysis-orchestration-types.js").AnalysisOrchestrationResult,
+  usefulDate?: Date,
+  triggerArticleId?: string | null,
 ): PublicationOrchestrationInput | null {
   if (analysis.folderId === null || analysis.publicationDecision === null) {
     return null;
@@ -337,8 +390,10 @@ function analysisToPublicationInput(
     validatedContent,
     sources: [],
     newFacts,
+    triggerArticleId: triggerArticleId ?? null,
     newSources: [],
     decisionMethod,
+    ...(usefulDate !== undefined ? { usefulDate } : {}),
   };
 }
 
@@ -397,6 +452,8 @@ function buildSummary(input: {
   matching: PipelineMatchingCounters;
   analysis: PipelineAnalysisCounters;
   publication: PipelinePublicationCounters;
+  editorial: PipelineEditorialCounters;
+  durationMs: number;
   errors: readonly PipelineNormalizedError[];
 }): PipelineCycleSummary {
   return {
@@ -408,6 +465,8 @@ function buildSummary(input: {
     matching: input.matching,
     analysis: input.analysis,
     publication: input.publication,
+    editorial: input.editorial,
+    durationMs: input.durationMs,
     errorCodes: input.errors.map((e) => e.code),
   };
 }
@@ -472,8 +531,19 @@ export function createPipelineOrchestrator(
   const heartbeatIntervalMs =
     options.heartbeatIntervalMs ?? DEFAULT_PIPELINE_HEARTBEAT_INTERVAL_MS;
   const backoffSchedule = options.backoffScheduleMs ?? SOURCE_BACKOFF_DELAYS_MS;
+  const freshnessMaxAgeMs =
+    options.editorialFreshnessMaxAgeMs ?? DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS;
+  const missingDatePolicy = options.editorialMissingDatePolicy ?? "reject";
+  const maxPublicationsPerCycle =
+    options.editorialMaxPublicationsPerCycle ??
+    DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE;
+  const deferralTtlMs =
+    options.editorialDeferralTtlMs ?? DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS;
   const loadRegistry = resolveRegistryLoader(options.loadSourceRegistry);
   const logger = options.logger;
+  const deferralRepository =
+    options.publicationDeferralRepository ??
+    createPublicationDeferralRepository(prisma);
 
   const lockRepository =
     options.lockRepository ?? createPipelineLockRepository(prisma);
@@ -501,7 +571,16 @@ export function createPipelineOrchestrator(
     const matching = { ...emptyMatchingCounters() };
     const analysis = { ...emptyAnalysisCounters() };
     const publication = { ...emptyPublicationCounters() };
+    const editorial = { ...emptyEditorialCounters() };
+    const burstGuard: EditorialBurstGuardState =
+      options.editorialBurstGuard ??
+      createEditorialBurstGuard(maxPublicationsPerCycle);
+    // Critical: long-lived orchestrator instances must reset every true cycle.
+    resetEditorialBurstGuard(burstGuard);
     const errors: PipelineNormalizedError[] = [];
+    const publicationEnabled = options.editorialPublicationEnabled !== false;
+    const burstSeedWindowMs =
+      options.editorialBurstSeedWindowMs ?? 15 * 60_000;
 
     let degraded = false;
     let rejectionCode: PipelineCycleRejectionCode | null = null;
@@ -557,6 +636,7 @@ export function createPipelineOrchestrator(
           matching,
           analysis,
           publication,
+          editorial,
           errors,
           trigger: input.trigger,
         });
@@ -578,6 +658,7 @@ export function createPipelineOrchestrator(
           matching,
           analysis,
           publication,
+          editorial,
           errors: [
             {
               code: "concurrent_lock",
@@ -592,6 +673,39 @@ export function createPipelineOrchestrator(
       lockStolen = acquire.stolen;
       runId = acquire.run.id;
       holderId = input.holderId;
+
+      // Restart-safe seed: recent durable emissions consume the cycle budget.
+      try {
+        const since = new Date(startedAt.getTime() - burstSeedWindowMs);
+        const recent =
+          await publicationRepository.countSuccessfulEditorialEmissionsSince(
+            since,
+          );
+        seedEditorialBurstGuard(burstGuard, recent);
+        if (recent > 0) {
+          logger?.info?.("editorial.burst_seeded", {
+            event: "editorial.burst_seeded",
+            recentSuccessfulPublications: recent,
+            publicationsThisCycle: burstGuard.publicationsThisCycle,
+            maxPublicationsPerCycle: burstGuard.maxPublicationsPerCycle,
+            publicationEnabled,
+          });
+        }
+      } catch (error) {
+        logger?.warn("editorial.burst_seed_failed", {
+          event: "editorial.burst_seed_failed",
+          message:
+            error instanceof Error ? error.message.slice(0, 160) : "seed failed",
+        });
+      }
+
+      if (!publicationEnabled) {
+        logger?.info?.("editorial.publication_disabled", {
+          event: "editorial.publication_disabled",
+          message:
+            "EDITORIAL_PUBLICATION_ENABLED=false — Discord editorial I/O deferred",
+        });
+      }
 
       heartbeat = scheduleHeartbeat(() => {
         void (async () => {
@@ -796,6 +910,68 @@ export function createPipelineOrchestrator(
           continue;
         }
 
+        const freshness = evaluateArticleFreshness({
+          publishedAt: article.publishedAt,
+          feedUpdatedAt: article.updatedAt,
+          now: clock.now(),
+          maxAgeMs: freshnessMaxAgeMs,
+          missingDatePolicy,
+        });
+
+        if (!freshness.ok) {
+          articles.freshnessRejected += 1;
+          editorial.freshnessRejected += 1;
+          if (
+            freshness.code === "freshness_missing_date" ||
+            freshness.code === "freshness_invalid_date"
+          ) {
+            articles.missingDate += 1;
+            editorial.missingDate += 1;
+          }
+          matching.ambiguous_no_action += 1;
+          try {
+            await folderRepository.recordDecision({
+              issue: "ambiguous_no_action",
+              articleId: article.id,
+              folderId: null,
+              confidence: "none",
+              motiveCodes: [freshness.code],
+              favorableSignals: [],
+              unfavorableSignals: [freshness.code],
+              proposalOrigin: "rule",
+              reevaluable: false,
+              decidedAt: clock.now(),
+            });
+          } catch (persistError) {
+            markDegraded(
+              freshness.code as PipelineNormalizedErrorCode,
+              persistError instanceof Error
+                ? persistError.message
+                : "persist freshness rejection failed",
+              { articleId: article.id, sourceId: article.sourceId },
+            );
+          }
+          logger?.info?.("editorial.freshness_rejected", {
+            event: "editorial.freshness_rejected",
+            decisionCode: freshness.code,
+            articleId: article.id,
+            sourceId: article.sourceId,
+            publishedAt: article.publishedAt?.toISOString() ?? null,
+            feedUpdatedAt: article.updatedAt?.toISOString() ?? null,
+            ageMs: freshness.ageMs,
+            maxAgeMs: freshness.maxAgeMs,
+          });
+          pushError(errors, {
+            code: freshness.code as PipelineNormalizedErrorCode,
+            message: `article rejected by freshness gate (${freshness.code})`,
+            articleId: article.id,
+            sourceId: article.sourceId,
+          });
+          continue;
+        }
+
+        editorial.freshnessOk += 1;
+
         try {
           const matchResult = await matchingOrchestrator.process({
             articleId: article.id,
@@ -892,7 +1068,7 @@ export function createPipelineOrchestrator(
             });
           }
 
-          await maybePublish(analysisResult);
+          await maybePublish(analysisResult, article);
         } catch (error) {
           matching.failed += 1;
           degraded = true;
@@ -905,6 +1081,39 @@ export function createPipelineOrchestrator(
         }
       }
 
+      editorial.backlogRemainingEstimate = Math.max(
+        0,
+        eligibleArticles.length -
+          editorial.freshnessOk -
+          editorial.freshnessRejected,
+      );
+
+      logger?.info?.("pipeline.cycle_editorial_summary", {
+        event: "pipeline.cycle_editorial_summary",
+        articlesCreated: articles.created,
+        articlesUpdated: articles.updated,
+        articlesUnchanged: articles.unchanged,
+        articlesDuplicates: articles.duplicates,
+        freshnessOk: editorial.freshnessOk,
+        freshnessRejected: editorial.freshnessRejected,
+        missingDate: editorial.missingDate,
+        analysesTriggered: analysis.analyzed,
+        publications: publication.published,
+        enrichments: publication.enriched,
+        publicationsBlocked: publication.blocked,
+        burstBlocked: editorial.burstBlocked,
+        backlogRemainingEstimate: editorial.backlogRemainingEstimate,
+        durationMsSoFar: clock.now().getTime() - startedAt.getTime(),
+      });
+
+      if (lockLost) {
+        return await releaseAndFinalize({
+          status: "failed",
+          errorMessage: "pipeline lock was lost",
+        });
+      }
+
+      await drainDeferredPublications();
       if (lockLost) {
         return await releaseAndFinalize({
           status: "failed",
@@ -999,6 +1208,7 @@ export function createPipelineOrchestrator(
         matching,
         analysis,
         publication,
+        editorial,
         errors,
         trigger: input.trigger,
       });
@@ -1085,6 +1295,7 @@ export function createPipelineOrchestrator(
             eligible.push(persisted.article);
           } else {
             articles.unchanged += 1;
+            articles.duplicates += 1;
           }
         } catch (error) {
           markDegraded(
@@ -1098,23 +1309,132 @@ export function createPipelineOrchestrator(
       }
     }
 
+    async function persistDeferral(input: {
+      folderId: string;
+      kind: "publish" | "enrich";
+      reason: string;
+      analysisAttemptId: string | null;
+      article: NormalizedArticle;
+      decisionCode: string;
+    }): Promise<void> {
+      const now = clock.now();
+      try {
+        // Schedule for a *later* cycle — same-cycle drain must not re-emit
+        // items we just deferred under the burst cap.
+        const nextAttemptAt = new Date(Math.max(now.getTime(), startedAt.getTime()) + 1_000);
+        await deferralRepository.upsertPending({
+          folderId: input.folderId,
+          kind: input.kind,
+          reason: input.reason,
+          analysisAttemptId: input.analysisAttemptId,
+          triggerArticleId: input.article.id,
+          articlePublishedAt: input.article.publishedAt,
+          nextAttemptAt,
+          expiresAt: new Date(now.getTime() + deferralTtlMs),
+          lastDecisionCode: input.decisionCode,
+        });
+      } catch (error) {
+        logger?.warn("editorial.deferral_persist_failed", {
+          event: "editorial.deferral_persist_failed",
+          folderId: input.folderId,
+          message:
+            error instanceof Error ? error.message.slice(0, 160) : "persist failed",
+        });
+      }
+    }
+
     async function maybePublish(
       analysisResult: import("./analysis-orchestration-types.js").AnalysisOrchestrationResult,
+      article: NormalizedArticle,
     ): Promise<void> {
-      const pubInput = analysisToPublicationInput(analysisResult);
+      const usefulDate = article.publishedAt ?? undefined;
+      const pubInput = analysisToPublicationInput(
+        analysisResult,
+        usefulDate,
+        article.id,
+      );
       if (pubInput === null) {
+        return;
+      }
+
+      const kind =
+        pubInput.decision === "enrich_thread_only" ? "enrich" : "publish";
+
+      if (!publicationEnabled) {
+        publication.deferred += 1;
+        await persistDeferral({
+          folderId: pubInput.folderId,
+          kind,
+          reason: "publication_disabled",
+          analysisAttemptId: pubInput.analysisAttemptId,
+          article,
+          decisionCode: "publication_disabled",
+        });
+        logger?.info?.("editorial.publication_disabled", {
+          event: "editorial.publication_disabled",
+          folderId: pubInput.folderId,
+          articleId: article.id,
+        });
+        return;
+      }
+
+      // Early burst check: persist deferral without Discord call.
+      const burst = evaluateBurstGuard(burstGuard);
+      if (!burst.ok) {
+        publication.blocked += 1;
+        publication.deferred += 1;
+        editorial.burstBlocked += 1;
+        await persistDeferral({
+          folderId: pubInput.folderId,
+          kind,
+          reason: "editorial_burst_suspended",
+          analysisAttemptId: pubInput.analysisAttemptId,
+          article,
+          decisionCode: "editorial_burst_suspended",
+        });
+        logger?.warn("editorial.burst_suspended", {
+          event: "editorial.burst_suspended",
+          decisionCode: burst.code,
+          folderId: pubInput.folderId,
+          articleId: article.id,
+          publicationsThisCycle: burst.publicationsThisCycle,
+          maxPublicationsPerCycle: burst.maxPublicationsPerCycle,
+        });
+        pushError(errors, {
+          code: "editorial_burst_suspended",
+          message:
+            "publication deferred — editorial burst guard suspended Discord I/O",
+          folderId: pubInput.folderId,
+          articleId: article.id,
+        });
         return;
       }
 
       const discordOk = await resolveDiscordAvailable();
       if (!discordOk) {
         publication.deferred += 1;
+        await persistDeferral({
+          folderId: pubInput.folderId,
+          kind,
+          reason: "discord_unavailable",
+          analysisAttemptId: pubInput.analysisAttemptId,
+          article,
+          decisionCode: "discord_unavailable",
+        });
         markDegraded("discord_unavailable", "Discord unavailable — publication deferred");
         return;
       }
 
       if (publicationOrchestrator === undefined) {
         publication.deferred += 1;
+        await persistDeferral({
+          folderId: pubInput.folderId,
+          kind,
+          reason: "discord_unavailable",
+          analysisAttemptId: pubInput.analysisAttemptId,
+          article,
+          decisionCode: "publication_orchestrator_missing",
+        });
         markDegraded(
           "discord_unavailable",
           "publication orchestrator not configured — publication deferred",
@@ -1124,6 +1444,47 @@ export function createPipelineOrchestrator(
 
       try {
         const result = await publicationOrchestrator.process(pubInput);
+        if (result.kind === "skipped") {
+          if (result.reason === "freshness_rejected") {
+            publication.blocked += 1;
+            editorial.freshnessRejected += 1;
+          } else if (result.reason === "needs_reconcile") {
+            // Discord may have accepted — consume burst (publication orchestrator
+            // may also count when it owns the guard; worker composition does not
+            // inject the guard into the publication orchestrator).
+            recordSuccessfulPublication(burstGuard);
+            publication.failed += 1;
+          } else if (
+            result.reason === "burst_deferred" ||
+            result.reason === "publication_disabled"
+          ) {
+            publication.blocked += 1;
+            publication.deferred += 1;
+            if (result.reason === "burst_deferred") {
+              editorial.burstBlocked += 1;
+            }
+            await persistDeferral({
+              folderId: pubInput.folderId,
+              kind,
+              reason:
+                result.reason === "publication_disabled"
+                  ? "publication_disabled"
+                  : "editorial_burst_suspended",
+              analysisAttemptId: pubInput.analysisAttemptId,
+              article,
+              decisionCode:
+                result.reason === "publication_disabled"
+                  ? "publication_disabled"
+                  : "editorial_burst_suspended",
+            });
+          }
+        } else if (result.kind === "succeeded" || result.kind === "enriched") {
+          recordSuccessfulPublication(burstGuard);
+          await deferralRepository.cancelPendingForFolder(pubInput.folderId);
+        } else if (result.kind === "partial") {
+          // Main message already on Discord — counts toward the cycle cap.
+          recordSuccessfulPublication(burstGuard);
+        }
         applyPublicationResult(result, false);
       } catch (error) {
         publication.failed += 1;
@@ -1135,7 +1496,242 @@ export function createPipelineOrchestrator(
       }
     }
 
+    async function drainDeferredPublications(): Promise<void> {
+      if (publicationOrchestrator === undefined) {
+        return;
+      }
+      if (!publicationEnabled) {
+        return;
+      }
+      const discordOk = await resolveDiscordAvailable();
+      if (!discordOk) {
+        return;
+      }
+
+      const now = clock.now();
+      // Always transition overdue pending → expired before counting/listing.
+      try {
+        const expiredCount = await deferralRepository.expireOverdue(now);
+        if (expiredCount > 0) {
+          logger?.info?.("editorial.deferral_ttl_expired", {
+            event: "editorial.deferral_ttl_expired",
+            expiredCount,
+          });
+        }
+      } catch (error) {
+        logger?.warn("editorial.deferral_expire_failed", {
+          event: "editorial.deferral_expire_failed",
+          message:
+            error instanceof Error
+              ? error.message.slice(0, 160)
+              : "expire failed",
+        });
+      }
+
+      // Drain uses whatever budget remains after new articles in this cycle.
+      // New items get first dibs in maybePublish; deferred items are never
+      // starved across cycles because the burst budget resets every cycle.
+      const remainingBudget = Math.max(
+        0,
+        maxPublicationsPerCycle - burstGuard.publicationsThisCycle,
+      );
+      if (remainingBudget === 0) {
+        editorial.backlogRemainingEstimate =
+          await deferralRepository.countPending(now).catch(() => 0);
+        return;
+      }
+      let due: Awaited<ReturnType<PublicationDeferralRepository["listDuePending"]>>;
+      try {
+        due = await deferralRepository.listDuePending(now, remainingBudget);
+      } catch (error) {
+        logger?.warn("editorial.deferral_list_failed", {
+          event: "editorial.deferral_list_failed",
+          message:
+            error instanceof Error ? error.message.slice(0, 160) : "list failed",
+        });
+        return;
+      }
+
+      for (const deferral of due) {
+        if (lockLost) {
+          break;
+        }
+        if (deferral.expiresAt.getTime() <= now.getTime()) {
+          await deferralRepository.markExpired(deferral.id, "freshness_stale");
+          continue;
+        }
+
+        // Re-check freshness on the deferred *trigger* article before Discord.
+        const freshness = evaluateArticleFreshness({
+          publishedAt: deferral.articlePublishedAt,
+          now,
+          maxAgeMs: freshnessMaxAgeMs,
+          missingDatePolicy,
+        });
+        if (!freshness.ok) {
+          await deferralRepository.markExpired(deferral.id, freshness.code);
+          publication.blocked += 1;
+          editorial.freshnessRejected += 1;
+          logger?.info?.("editorial.deferral_expired", {
+            event: "editorial.deferral_expired",
+            deferralId: deferral.id,
+            folderId: deferral.folderId,
+            decisionCode: freshness.code,
+          });
+          continue;
+        }
+
+        if (!evaluateBurstGuard(burstGuard).ok) {
+          editorial.burstBlocked += 1;
+          break;
+        }
+
+        if (deferral.analysisAttemptId === null) {
+          await deferralRepository.markExpired(
+            deferral.id,
+            "missing_analysis_attempt",
+          );
+          continue;
+        }
+
+        let attemptRow: {
+          id: string;
+          folderId: string;
+          publicationDecision: string | null;
+          aggregateFingerprint: string;
+          proposal: unknown;
+          proposalOrigin: string | null;
+          backendScoring: unknown;
+        } | null;
+        try {
+          attemptRow = await prisma.analysisAttempt.findUnique({
+            where: { id: deferral.analysisAttemptId },
+            select: {
+              id: true,
+              folderId: true,
+              publicationDecision: true,
+              aggregateFingerprint: true,
+              proposal: true,
+              proposalOrigin: true,
+              backendScoring: true,
+            },
+          });
+        } catch {
+          attemptRow = null;
+        }
+
+        if (
+          attemptRow === null ||
+          (attemptRow.publicationDecision !== "publish" &&
+            attemptRow.publicationDecision !== "enrich_thread_only")
+        ) {
+          await deferralRepository.markExpired(
+            deferral.id,
+            "analysis_not_publishable",
+          );
+          continue;
+        }
+
+        const proposal = attemptRow.proposal as {
+          summary?: string;
+          classification?: { primaryCategory?: string };
+          editorialProposal?: {
+            publishWorthiness?: string;
+            suggestedChannelRole?: string;
+          };
+        } | null;
+        const scoring = attemptRow.backendScoring as {
+          composite?: number;
+        } | null;
+
+        const suggestedRole =
+          proposal?.editorialProposal?.suggestedChannelRole ?? null;
+        const channelHint =
+          suggestedRole === "annonces_majeures" ||
+          suggestedRole === "veille_pertinente" ||
+          suggestedRole === "flux_ia" ||
+          suggestedRole === "none"
+            ? suggestedRole
+            : ("veille_pertinente" as const);
+
+        try {
+          const result = await publicationOrchestrator.process({
+            folderId: deferral.folderId,
+            decision: attemptRow.publicationDecision as
+              | "publish"
+              | "enrich_thread_only",
+            analysisAttemptId: attemptRow.id,
+            channelHint,
+            aggregateFingerprint: attemptRow.aggregateFingerprint,
+            validatedContent:
+              proposal?.summary !== undefined
+                ? {
+                    summary: proposal.summary,
+                    primaryCategory:
+                      proposal.classification?.primaryCategory ?? "other",
+                    publishWorthiness:
+                      (proposal.editorialProposal?.publishWorthiness as
+                        | "none"
+                        | "low"
+                        | "medium"
+                        | "high") ?? "medium",
+                    composite: scoring?.composite ?? 0,
+                  }
+                : null,
+            usefulDate: deferral.articlePublishedAt ?? undefined,
+            triggerArticleId: deferral.triggerArticleId,
+            decisionMethod:
+              attemptRow.proposalOrigin === "deterministic_fallback"
+                ? "deterministic_fallback"
+                : "llm_analysis",
+          });
+
+          if (result.kind === "succeeded" || result.kind === "enriched") {
+            recordSuccessfulPublication(burstGuard);
+            await deferralRepository.markReleased(deferral.id);
+            applyPublicationResult(result, false);
+          } else if (result.kind === "partial") {
+            recordSuccessfulPublication(burstGuard);
+            applyPublicationResult(result, false);
+          } else if (
+            result.kind === "skipped" &&
+            result.reason === "burst_deferred"
+          ) {
+            editorial.burstBlocked += 1;
+            break;
+          } else if (
+            result.kind === "skipped" &&
+            result.reason === "freshness_rejected"
+          ) {
+            await deferralRepository.markExpired(deferral.id, "freshness_rejected");
+            publication.blocked += 1;
+          } else {
+            applyPublicationResult(result, false);
+          }
+        } catch (error) {
+          publication.failed += 1;
+          markDegraded(
+            "publication_failed",
+            error instanceof Error
+              ? error.message
+              : "deferred publication failed",
+            { folderId: deferral.folderId },
+          );
+        }
+      }
+
+      try {
+        editorial.backlogRemainingEstimate =
+          await deferralRepository.countPending(now);
+      } catch {
+        // best-effort
+      }
+    }
+
     async function resumePublications(): Promise<void> {
+      if (!publicationEnabled) {
+        return;
+      }
       let needing: FolderPublicationRecord[];
       try {
         needing = await publicationRepository.listPublicationsNeedingResume();
@@ -1257,6 +1853,7 @@ export function createPipelineOrchestrator(
       errorMessage: string | null;
     }): Promise<PipelineCycleResult> {
       const finishedAt = clock.now();
+      const durationMs = finishedAt.getTime() - startedAt.getTime();
       const summary = buildSummary({
         degraded,
         rejectionCode,
@@ -1265,6 +1862,8 @@ export function createPipelineOrchestrator(
         matching,
         analysis,
         publication,
+        editorial,
+        durationMs,
         errors,
       });
 
@@ -1303,6 +1902,7 @@ export function createPipelineOrchestrator(
         matching,
         analysis,
         publication,
+        editorial,
         errors,
         trigger: input.trigger,
       });
@@ -1324,9 +1924,11 @@ export function createPipelineOrchestrator(
     matching: PipelineMatchingCounters;
     analysis: PipelineAnalysisCounters;
     publication: PipelinePublicationCounters;
+    editorial: PipelineEditorialCounters;
     errors: readonly PipelineNormalizedError[];
     trigger: import("./administration-types.js").PipelineRunTrigger;
   }): PipelineCycleResult {
+    const durationMs = args.finishedAt.getTime() - args.startedAt.getTime();
     const summary = buildSummary({
       degraded: args.degraded,
       rejectionCode: args.rejectionCode,
@@ -1335,6 +1937,8 @@ export function createPipelineOrchestrator(
       matching: args.matching,
       analysis: args.analysis,
       publication: args.publication,
+      editorial: args.editorial,
+      durationMs,
       errors: args.errors,
     });
 
@@ -1344,6 +1948,7 @@ export function createPipelineOrchestrator(
       trigger: args.trigger,
       startedAt: args.startedAt,
       finishedAt: args.finishedAt,
+      durationMs,
       lockAcquired: args.lockAcquired,
       lockStolen: args.lockStolen,
       rejectionCode: args.rejectionCode,
@@ -1353,6 +1958,7 @@ export function createPipelineOrchestrator(
       matching: args.matching,
       analysis: args.analysis,
       publication: args.publication,
+      editorial: args.editorial,
       errors: args.errors,
       summary,
     };

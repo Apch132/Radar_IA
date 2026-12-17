@@ -92,10 +92,54 @@ export interface PublicationRepository {
   }): Promise<FolderPublicationRecord[]>;
 
   /**
-   * Claim exclusive Discord execution for a reserved attempt (010.1A AUD-002).
-   * Returns null when another holder still holds a valid lease.
+   * Claim exclusive Discord execution for a *reserved* attempt (010.1A AUD-002).
+   * Never claims `uncertain` attempts (those must be reconciled, not re-sent).
+   * Same-holder reclaim of a non-expired lease is refused — prevents concurrent
+   * re-entry that would blind-resend after Discord accepted a message.
+   * Returns null when another holder still holds a valid lease, or when the
+   * attempt is not claimable for send.
    */
   claimExecution(input: {
+    attemptId: string;
+    holderId: string;
+    leaseMs: number;
+    now?: Date;
+  }): Promise<PublicationAttemptRecord | null>;
+
+  /**
+   * BEFORE calling Discord: atomic reserved → uncertain so a lost response or
+   * crash cannot leave a re-sendable reserved attempt. Must succeed before I/O.
+   * Only the holder with a still-valid lease wins; already-uncertain returns null
+   * (do not grant a second send right).
+   */
+  markDiscordSendInFlight(input: {
+    attemptId: string;
+    holderId: string;
+    now?: Date;
+  }): Promise<PublicationAttemptRecord | null>;
+
+  /**
+   * After Discord accepts a send (or to attach snowflakes to an in-flight
+   * uncertain attempt): persist observed snowflake(s). Blocks re-send.
+   */
+  markDiscordSendObserved(input: {
+    attemptId: string;
+    discordMessageId?: string | null;
+    discordThreadId?: string | null;
+    holderId: string;
+  }): Promise<PublicationAttemptRecord | null>;
+
+  /** List attempts awaiting Discord/PG reconciliation (status=uncertain). */
+  listUncertainAttempts(options?: {
+    take?: number;
+  }): Promise<PublicationAttemptRecord[]>;
+
+  /**
+   * Claim an uncertain attempt for reconciliation only (no Discord send).
+   * Allows expired lease takeover or free claim; not same-holder parallel claim
+   * while lease is still valid under a different holder.
+   */
+  claimUncertainReconcile(input: {
     attemptId: string;
     holderId: string;
     leaseMs: number;
@@ -107,6 +151,12 @@ export interface PublicationRepository {
     attemptId: string;
     holderId: string;
   }): Promise<PublicationAttemptRecord | null>;
+
+  /**
+   * Count publish/enrich attempts that consumed (or may have consumed) a Discord
+   * emission since `since` — `succeeded` and `uncertain` (restart-safe burst seed).
+   */
+  countSuccessfulEditorialEmissionsSince(since: Date): Promise<number>;
 }
 
 type FolderPublicationRow = {
@@ -305,7 +355,7 @@ async function resolveAttempt(
       where: {
         folderId: input.folderId,
         idempotencyKey: input.idempotencyKey,
-        status: { in: ["reserved", "succeeded"] },
+        status: { in: ["reserved", "uncertain", "succeeded"] },
       },
       orderBy: [{ attemptNumber: "desc" }, { createdAt: "desc" }],
     })) as PublicationAttemptRow | null;
@@ -415,7 +465,7 @@ export function createPublicationRepository(
         const active = (await tx.publicationAttempt.findFirst({
           where: {
             idempotencyKey,
-            status: { in: ["reserved", "succeeded"] },
+            status: { in: ["reserved", "uncertain", "succeeded"] },
           },
           orderBy: [{ attemptNumber: "desc" }],
         })) as PublicationAttemptRow | null;
@@ -437,7 +487,7 @@ export function createPublicationRepository(
             where: {
               folderId: input.folderId,
               kind: "publish",
-              status: "reserved",
+              status: { in: ["reserved", "uncertain"] },
             },
             orderBy: [{ attemptNumber: "desc" }],
           })) as PublicationAttemptRow | null;
@@ -549,7 +599,7 @@ export function createPublicationRepository(
         const active = (await tx.publicationAttempt.findFirst({
           where: {
             idempotencyKey: input.idempotencyKey,
-            status: { in: ["reserved", "succeeded"] },
+            status: { in: ["reserved", "uncertain", "succeeded"] },
           },
           orderBy: [{ attemptNumber: "desc" }],
         })) as PublicationAttemptRow | null;
@@ -663,7 +713,10 @@ export function createPublicationRepository(
             attemptId: input.attemptId,
             idempotencyKey: input.idempotencyKey,
           });
-          if (current.status === "reserved") {
+          if (
+            current.status === "reserved" ||
+            current.status === "uncertain"
+          ) {
             attempt = (await tx.publicationAttempt.update({
               where: { id: current.id },
               data: {
@@ -675,6 +728,8 @@ export function createPublicationRepository(
                 nextAttemptAt: null,
                 durationMs: input.durationMs ?? null,
                 attemptedAt: new Date(),
+                executionHolderId: null,
+                executionLeaseExpiresAt: null,
               },
             })) as PublicationAttemptRow;
           } else {
@@ -731,7 +786,10 @@ export function createPublicationRepository(
             attemptId: input.attemptId,
             idempotencyKey: input.idempotencyKey,
           });
-          if (current.status === "reserved") {
+          if (
+            current.status === "reserved" ||
+            current.status === "uncertain"
+          ) {
             attempt = (await tx.publicationAttempt.update({
               where: { id: current.id },
               data: {
@@ -742,6 +800,8 @@ export function createPublicationRepository(
                 nextAttemptAt: null,
                 durationMs: input.durationMs ?? null,
                 attemptedAt: new Date(),
+                executionHolderId: null,
+                executionLeaseExpiresAt: null,
               },
             })) as PublicationAttemptRow;
           } else {
@@ -795,7 +855,10 @@ export function createPublicationRepository(
             attemptId: input.attemptId,
             idempotencyKey: input.idempotencyKey,
           });
-          if (current.status === "reserved") {
+          if (
+            current.status === "reserved" ||
+            current.status === "uncertain"
+          ) {
             attempt = (await tx.publicationAttempt.update({
               where: { id: current.id },
               data: {
@@ -806,6 +869,8 @@ export function createPublicationRepository(
                 nextAttemptAt: null,
                 durationMs: input.durationMs ?? null,
                 attemptedAt: new Date(),
+                executionHolderId: null,
+                executionLeaseExpiresAt: null,
               },
             })) as PublicationAttemptRow;
           } else {
@@ -838,10 +903,26 @@ export function createPublicationRepository(
           idempotencyKey: input.idempotencyKey,
         });
 
-        if (current.status !== "reserved" && current.status !== "failed") {
+        // `uncertain` may be aborted only when we know Discord did not create
+        // a message (definite pre-accept failure). Ambiguous outcomes must stay
+        // uncertain for manual reconcile — never auto-resend.
+        if (
+          current.status !== "reserved" &&
+          current.status !== "failed" &&
+          current.status !== "uncertain"
+        ) {
           throw new PublicationPersistenceError(
             "inconsistent_state",
             `Cannot record failure on attempt ${current.id} with status ${current.status}`,
+          );
+        }
+        if (
+          current.status === "uncertain" &&
+          (current.discordMessageId !== null || current.discordThreadId !== null)
+        ) {
+          throw new PublicationPersistenceError(
+            "inconsistent_state",
+            `Cannot fail uncertain attempt ${current.id} that already observed Discord IDs`,
           );
         }
 
@@ -854,6 +935,8 @@ export function createPublicationRepository(
             nextAttemptAt: input.nextAttemptAt ?? null,
             durationMs: input.durationMs ?? null,
             attemptedAt: new Date(),
+            executionHolderId: null,
+            executionLeaseExpiresAt: null,
           },
         })) as PublicationAttemptRow;
 
@@ -928,7 +1011,7 @@ export function createPublicationRepository(
       const row = (await prisma.publicationAttempt.findFirst({
         where: {
           idempotencyKey,
-          status: { in: ["reserved", "succeeded"] },
+          status: { in: ["reserved", "uncertain", "succeeded"] },
         },
         orderBy: [{ attemptNumber: "desc" }, { createdAt: "desc" }],
       })) as PublicationAttemptRow | null;
@@ -982,6 +1065,8 @@ export function createPublicationRepository(
       const now = input.now ?? new Date();
       const leaseExpiresAt = new Date(now.getTime() + input.leaseMs);
 
+      // Only never-sent attempts. Same-holder reclaim of a live lease is refused
+      // so a second in-process entry cannot blind-resend after Discord accepted.
       const updated = await prisma.publicationAttempt.updateMany({
         where: {
           id: input.attemptId,
@@ -989,7 +1074,6 @@ export function createPublicationRepository(
           OR: [
             { executionHolderId: null },
             { executionLeaseExpiresAt: { lte: now } },
-            { executionHolderId: input.holderId },
           ],
         },
         data: {
@@ -1004,6 +1088,140 @@ export function createPublicationRepository(
         where: { id: input.attemptId },
       })) as PublicationAttemptRow | null;
       return row === null ? null : mapAttempt(row);
+    },
+
+    async markDiscordSendInFlight(input) {
+      assertNonEmpty(input.attemptId, "attemptId");
+      assertNonEmpty(input.holderId, "holderId");
+      const now = input.now ?? new Date();
+
+      // Atomic conditional flip: concurrent callers cannot both obtain send right.
+      // Requires reserved + matching holder + non-expired lease (or null lease).
+      // Already-uncertain / wrong holder / expired lease → count 0 → deny Discord.
+      const flipped = await prisma.publicationAttempt.updateMany({
+        where: {
+          id: input.attemptId,
+          status: "reserved",
+          executionHolderId: input.holderId,
+          OR: [
+            { executionLeaseExpiresAt: null },
+            { executionLeaseExpiresAt: { gt: now } },
+          ],
+        },
+        data: {
+          status: "uncertain",
+          errorCode: null,
+          retryable: true,
+          executionHolderId: input.holderId,
+        },
+      });
+      if (flipped.count === 0) {
+        return null;
+      }
+      const row = (await prisma.publicationAttempt.findUnique({
+        where: { id: input.attemptId },
+      })) as PublicationAttemptRow | null;
+      return row === null ? null : mapAttempt(row);
+    },
+
+    async markDiscordSendObserved(input) {
+      assertNonEmpty(input.attemptId, "attemptId");
+      assertNonEmpty(input.holderId, "holderId");
+      if (input.discordMessageId) {
+        assertSnowflake(input.discordMessageId, "discordMessageId");
+      }
+      if (input.discordThreadId) {
+        assertSnowflake(input.discordThreadId, "discordThreadId");
+      }
+
+      const existing = (await prisma.publicationAttempt.findUnique({
+        where: { id: input.attemptId },
+      })) as PublicationAttemptRow | null;
+      if (existing === null) {
+        return null;
+      }
+      if (
+        existing.executionHolderId !== null &&
+        existing.executionHolderId !== input.holderId
+      ) {
+        return null;
+      }
+      if (
+        existing.status !== "reserved" &&
+        existing.status !== "uncertain"
+      ) {
+        return mapAttempt(existing);
+      }
+
+      const updated = (await prisma.publicationAttempt.update({
+        where: { id: input.attemptId },
+        data: {
+          status: "uncertain",
+          discordMessageId:
+            input.discordMessageId ?? existing.discordMessageId,
+          discordThreadId: input.discordThreadId ?? existing.discordThreadId,
+          errorCode: "persist_failed",
+          retryable: true,
+          executionHolderId: input.holderId,
+        },
+      })) as PublicationAttemptRow;
+      return mapAttempt(updated);
+    },
+
+    async listUncertainAttempts(options = {}) {
+      const take = options.take ?? 50;
+      const rows = (await prisma.publicationAttempt.findMany({
+        where: { status: "uncertain" },
+        orderBy: [{ attemptedAt: "asc" }],
+        take,
+      })) as PublicationAttemptRow[];
+      return rows.map(mapAttempt);
+    },
+
+    async claimUncertainReconcile(input) {
+      assertNonEmpty(input.attemptId, "attemptId");
+      assertNonEmpty(input.holderId, "holderId");
+      if (!Number.isInteger(input.leaseMs) || input.leaseMs < 1) {
+        throw new PublicationPersistenceError(
+          "inconsistent_state",
+          "leaseMs must be a positive integer",
+        );
+      }
+      const now = input.now ?? new Date();
+      const leaseExpiresAt = new Date(now.getTime() + input.leaseMs);
+      const updated = await prisma.publicationAttempt.updateMany({
+        where: {
+          id: input.attemptId,
+          status: "uncertain",
+          OR: [
+            { executionHolderId: null },
+            { executionLeaseExpiresAt: { lte: now } },
+          ],
+        },
+        data: {
+          executionHolderId: input.holderId,
+          executionLeaseExpiresAt: leaseExpiresAt,
+        },
+      });
+      if (updated.count === 0) {
+        return null;
+      }
+      const row = (await prisma.publicationAttempt.findUnique({
+        where: { id: input.attemptId },
+      })) as PublicationAttemptRow | null;
+      return row === null ? null : mapAttempt(row);
+    },
+
+    async countSuccessfulEditorialEmissionsSince(since) {
+      // Include `uncertain`: Discord may already have accepted — must consume
+      // burst budget so ambiguous outcomes cannot flood the cap forever.
+      return prisma.publicationAttempt.count({
+        where: {
+          status: { in: ["succeeded", "uncertain"] },
+          kind: { in: ["publish", "enrich"] },
+          attemptedAt: { gte: since },
+        },
+      });
     },
 
     async clearExecutionLease(input) {

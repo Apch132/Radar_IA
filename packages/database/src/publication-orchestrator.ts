@@ -1,15 +1,23 @@
 import type { PrismaClient } from "@prisma/client";
 import {
   CHANNEL_HINT_TO_ROLE,
+  DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS,
   PublicationContentError,
   buildEnrichmentPublicationContent,
   buildMainPublicationContent,
   type BuildEnrichmentPublicationContentResult,
   type BuildMainPublicationContentResult,
+  type EditorialBurstGuardState,
+  type FreshnessMissingDatePolicy,
   type PublicationChannelHint,
   type PublicationChannelRole,
 } from "@radar-ia/shared";
 
+import {
+  evaluateEditorialGateForFolder,
+  noteEditorialPublicationSuccess,
+  type EditorialGateConfig,
+} from "./editorial-publication-gate.js";
 import { createNewsFolderRepository } from "./news-folder-repository.js";
 import type { NewsFolderRepository } from "./news-folder-repository.js";
 import {
@@ -82,6 +90,18 @@ export interface PublicationOrchestratorOptions {
   executionHolderId?: string;
   /** Lease duration for Discord I/O (default 120s). */
   executionLeaseMs?: number;
+  /** Editorial freshness window (ms). Defaults to 7 days. */
+  editorialFreshnessMaxAgeMs?: number;
+  editorialMissingDatePolicy?: FreshnessMissingDatePolicy;
+  /**
+   * Shared per-cycle burst guard (optional). Owned by the pipeline cycle —
+   * do not create a long-lived private guard here.
+   */
+  editorialBurstGuard?: EditorialBurstGuardState;
+  /** Global editorial Discord kill switch. Default true. */
+  editorialPublicationEnabled?: boolean;
+  /** When false, skip editorial gate (tests only). Default true. */
+  enforceEditorialGate?: boolean;
   /** Structured publication logs (no secrets). */
   logger?: {
     info?(message: string, detail?: Record<string, unknown>): void;
@@ -173,6 +193,18 @@ function isRetryablePortCode(code: PublicationErrorCode): boolean {
   );
 }
 
+/**
+ * Failures where Discord may already have accepted the message (lost response,
+ * mid-flight disconnect). Must NOT auto-resend — leave attempt `uncertain`.
+ */
+function isAmbiguousDiscordSendFailure(code: PublicationErrorCode): boolean {
+  return (
+    code === "discord_timeout" ||
+    code === "discord_unavailable" ||
+    code === "unknown"
+  );
+}
+
 function mapPortError(error: unknown): {
   code: PublicationErrorCode;
   retryable: boolean;
@@ -249,6 +281,19 @@ export function createPublicationOrchestrator(
     `pub:${process.pid}:${Math.random().toString(36).slice(2, 10)}`;
   const executionLeaseMs = options.executionLeaseMs ?? 120_000;
   const logger = options.logger;
+  const enforceEditorialGate = options.enforceEditorialGate !== false;
+  /** Burst is optional and must be cycle-scoped by the caller (pipeline). */
+  const burstGuard: EditorialBurstGuardState | undefined =
+    options.editorialBurstGuard;
+  const publicationEnabled = options.editorialPublicationEnabled !== false;
+  const editorialGateConfig: EditorialGateConfig = {
+    freshnessMaxAgeMs:
+      options.editorialFreshnessMaxAgeMs ?? DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS,
+    missingDatePolicy: options.editorialMissingDatePolicy ?? "reject",
+    now,
+    burstGuard,
+    publicationEnabled,
+  };
 
   function logPublication(
     event: string,
@@ -414,6 +459,19 @@ export function createPublicationOrchestrator(
         ? threadReserve.attempt.id
         : threadReserve.attempt.id;
 
+    if (threadReserve.attempt.status === "uncertain") {
+      return {
+        kind: "partial" as const,
+        folderId: input.folderId,
+        mainMessageId: input.mainMessageId,
+        pending: "thread" as const,
+        publication: threadReserve.publication,
+        attempt: threadReserve.attempt,
+        errorCode: "persist_failed" as const,
+        retryable: false,
+      };
+    }
+
     const threadClaimed = await claimDiscordExecution(threadAttemptId);
     if (threadClaimed === null) {
       return {
@@ -428,12 +486,36 @@ export function createPublicationOrchestrator(
       };
     }
 
+    const threadInFlight = await publicationRepository.markDiscordSendInFlight({
+      attemptId: threadAttemptId,
+      holderId: executionHolderId,
+      now: now(),
+    });
+    if (threadInFlight === null) {
+      return {
+        kind: "partial" as const,
+        folderId: input.folderId,
+        mainMessageId: input.mainMessageId,
+        pending: "thread" as const,
+        publication: threadReserve.publication,
+        attempt: threadClaimed,
+        errorCode: "persist_failed" as const,
+        retryable: true,
+      };
+    }
+
     try {
       const { threadId } = await discord.startThread({
         channelId: input.channelId,
         messageId: input.mainMessageId,
         name: input.threadName,
         autoArchiveMinutes: PUBLICATION_THREAD_AUTO_ARCHIVE_MINUTES,
+      });
+
+      const observedThread = await publicationRepository.markDiscordSendObserved({
+        attemptId: threadAttemptId,
+        discordThreadId: threadId,
+        holderId: executionHolderId,
       });
 
       try {
@@ -455,23 +537,46 @@ export function createPublicationOrchestrator(
           channelRole: input.channelRole,
         };
       } catch {
-        await releaseDiscordExecution(threadAttemptId);
+        // Keep uncertain + lease semantics — never re-create the thread blindly.
         const publication =
           await publicationRepository.getPublicationByFolder(input.folderId);
+        logger?.warn?.("publication.thread_persist_failed", {
+          event: "publication.thread_persist_failed",
+          folderId: input.folderId,
+          threadId,
+        });
         return {
           kind: "partial",
           folderId: input.folderId,
           mainMessageId: input.mainMessageId,
           pending: "thread",
           publication: publication!,
-          attempt: null,
+          attempt: observedThread,
           errorCode: "persist_failed",
           retryable: false,
         };
       }
     } catch (error) {
-      await releaseDiscordExecution(threadAttemptId);
       const mapped = mapPortError(error);
+      if (isAmbiguousDiscordSendFailure(mapped.code)) {
+        logger?.warn?.("publication.discord_outcome_uncertain", {
+          event: "publication.discord_outcome_uncertain",
+          folderId: input.folderId,
+          attemptId: threadAttemptId,
+          errorCode: mapped.code,
+          operation: "create_thread",
+        });
+        return {
+          kind: "partial",
+          folderId: input.folderId,
+          mainMessageId: input.mainMessageId,
+          pending: "thread",
+          publication: threadReserve.publication,
+          attempt: threadInFlight,
+          errorCode: mapped.code,
+          retryable: false,
+        };
+      }
       const recorded = await recordPortFailure({
         folderId: input.folderId,
         attemptId: threadAttemptId,
@@ -647,6 +752,18 @@ export function createPublicationOrchestrator(
 
     if (reserve.kind === "idempotent_hit") {
       const pub = reserve.publication;
+      // Discord accepted previously but FolderPublication may be incomplete.
+      if (reserve.attempt.status === "uncertain") {
+        return reconcileUncertainPublish({
+          folderId,
+          attempt: reserve.attempt,
+          channelId,
+          channelRole,
+          analysisAttemptId: input.analysisAttemptId,
+          threadName: built.threadName,
+          startedAt,
+        });
+      }
       if (
         pub.hasMainPublication &&
         pub.mainMessageId != null &&
@@ -692,14 +809,48 @@ export function createPublicationOrchestrator(
       reserve.kind === "reserved" ? reserve.attempt : reserve.attempt;
     const publicationAfterReserve = reserve.publication;
 
+    if (attempt.status === "uncertain") {
+      return reconcileUncertainPublish({
+        folderId,
+        attempt,
+        channelId,
+        channelRole,
+        analysisAttemptId: input.analysisAttemptId,
+        threadName: built.threadName,
+        startedAt,
+      });
+    }
+
     const claimed = await claimDiscordExecution(attempt.id);
     if (claimed === null) {
       return skipped({
-        reason: "idempotent_hit",
+        reason: "needs_reconcile",
         folderId,
         publication: publicationAfterReserve,
         attempt,
         errorCode: "hold",
+      });
+    }
+
+    // Persist uncertain BEFORE Discord I/O so a lost response cannot leave a
+    // re-sendable reserved attempt. If PG is down here, do not call Discord.
+    const inFlight = await publicationRepository.markDiscordSendInFlight({
+      attemptId: attempt.id,
+      holderId: executionHolderId,
+      now: now(),
+    });
+    if (inFlight === null) {
+      logger?.warn?.("publication.mark_in_flight_failed", {
+        event: "publication.mark_in_flight_failed",
+        folderId,
+        attemptId: attempt.id,
+      });
+      return failed({
+        folderId,
+        error: "persist_failed",
+        retryable: true,
+        publication: publicationAfterReserve,
+        attempt: claimed,
       });
     }
 
@@ -711,8 +862,25 @@ export function createPublicationOrchestrator(
       });
       messageId = sent.messageId;
     } catch (error) {
-      await releaseDiscordExecution(attempt.id);
       const mapped = mapPortError(error);
+      if (isAmbiguousDiscordSendFailure(mapped.code)) {
+        // Discord may have accepted the message — never auto-resend.
+        logger?.warn?.("publication.discord_outcome_uncertain", {
+          event: "publication.discord_outcome_uncertain",
+          folderId,
+          attemptId: attempt.id,
+          errorCode: mapped.code,
+          operation: "send_main",
+        });
+        return skipped({
+          reason: "needs_reconcile",
+          folderId,
+          publication: publicationAfterReserve,
+          attempt: inFlight,
+          errorCode: mapped.code,
+        });
+      }
+      // Definite not-sent: fail the uncertain attempt so a later reserve can retry.
       const recorded = await recordPortFailure({
         folderId,
         attemptId: attempt.id,
@@ -730,23 +898,74 @@ export function createPublicationOrchestrator(
       });
     }
 
-    await releaseDiscordExecution(attempt.id);
+    // Attach observed snowflake (attempt already uncertain from in-flight).
+    const observed = await publicationRepository.markDiscordSendObserved({
+      attemptId: attempt.id,
+      discordMessageId: messageId,
+      holderId: executionHolderId,
+    });
+    if (observed === null) {
+      logger?.warn?.("publication.mark_observed_failed", {
+        event: "publication.mark_observed_failed",
+        folderId,
+        mainMessageId: messageId,
+      });
+    }
 
+    // Persist FolderPublication; never delete the Discord message on failure.
     let publicationAfterMain: FolderPublicationRecord;
     try {
-      const persisted = await publicationRepository.recordMainPublicationSuccess(
-        {
+      let persisted: Awaited<
+        ReturnType<PublicationRepository["recordMainPublicationSuccess"]>
+      > | null = null;
+      let lastPersistError: unknown;
+      for (let attemptPersist = 0; attemptPersist < 3; attemptPersist += 1) {
+        try {
+          persisted = await publicationRepository.recordMainPublicationSuccess({
+            folderId,
+            guildId,
+            channelId,
+            mainMessageId: messageId,
+            threadId: null,
+            analysisAttemptId: input.analysisAttemptId,
+            attemptId: attempt.id,
+            durationMs: Math.max(0, now().getTime() - startedAt),
+          });
+          break;
+        } catch (persistError) {
+          lastPersistError = persistError;
+        }
+      }
+      if (persisted === null) {
+        logger?.warn?.("publication.persist_retry_exhausted", {
+          event: "publication.persist_retry_exhausted",
           folderId,
-          guildId,
-          channelId,
           mainMessageId: messageId,
-          threadId: null,
-          analysisAttemptId: input.analysisAttemptId,
-          attemptId: attempt.id,
-          durationMs: Math.max(0, now().getTime() - startedAt),
-        },
-      );
+          message:
+            lastPersistError instanceof Error
+              ? lastPersistError.message.slice(0, 160)
+              : "persist failed",
+        });
+        // Attempt is uncertain — do not re-send; reconcile later.
+        return {
+          kind: "partial",
+          folderId,
+          mainMessageId: messageId,
+          pending: "thread",
+          publication: {
+            ...publicationAfterReserve,
+            channelId,
+            mainMessageId: messageId,
+            status: "partial",
+            hasMainPublication: true,
+          },
+          attempt: observed ?? attempt,
+          errorCode: "persist_failed",
+          retryable: true,
+        };
+      }
       publicationAfterMain = persisted.publication;
+      await releaseDiscordExecution(attempt.id);
     } catch {
       return {
         kind: "partial",
@@ -760,9 +979,9 @@ export function createPublicationOrchestrator(
           status: "partial",
           hasMainPublication: true,
         },
-        attempt,
+        attempt: observed ?? attempt,
         errorCode: "persist_failed",
-        retryable: false,
+        retryable: true,
       };
     }
 
@@ -774,6 +993,93 @@ export function createPublicationOrchestrator(
       channelRole,
       startedAt,
     });
+  }
+
+  async function reconcileUncertainPublish(input: {
+    folderId: string;
+    attempt: PublicationAttemptRecord;
+    channelId: string;
+    channelRole: PublicationChannelRole;
+    analysisAttemptId: string | null;
+    threadName: string;
+    startedAt: number;
+  }): Promise<PublicationOrchestrationResult> {
+    const claimed = await publicationRepository.claimUncertainReconcile({
+      attemptId: input.attempt.id,
+      holderId: executionHolderId,
+      leaseMs: executionLeaseMs,
+      now: now(),
+    });
+    if (claimed === null) {
+      return skipped({
+        reason: "needs_reconcile",
+        folderId: input.folderId,
+        publication: null,
+        attempt: input.attempt,
+        errorCode: "hold",
+      });
+    }
+    const messageId = claimed.discordMessageId;
+    if (messageId === null) {
+      logger?.warn?.("publication.uncertain_missing_message_id", {
+        event: "publication.uncertain_missing_message_id",
+        folderId: input.folderId,
+        attemptId: claimed.id,
+      });
+      return skipped({
+        reason: "needs_reconcile",
+        folderId: input.folderId,
+        attempt: claimed,
+        errorCode: "persist_failed",
+      });
+    }
+
+    try {
+      const persisted = await publicationRepository.recordMainPublicationSuccess({
+        folderId: input.folderId,
+        guildId,
+        channelId: input.channelId,
+        mainMessageId: messageId,
+        threadId: claimed.discordThreadId,
+        analysisAttemptId: input.analysisAttemptId,
+        attemptId: claimed.id,
+        durationMs: Math.max(0, now().getTime() - input.startedAt),
+      });
+      await releaseDiscordExecution(claimed.id);
+      if (persisted.publication.threadId != null) {
+        return {
+          kind: "succeeded",
+          folderId: input.folderId,
+          mainMessageId: messageId,
+          threadId: persisted.publication.threadId,
+          publication: persisted.publication,
+          attempt: persisted.attempt,
+          channelRole: input.channelRole,
+        };
+      }
+      return completeThread({
+        folderId: input.folderId,
+        channelId: input.channelId,
+        mainMessageId: messageId,
+        threadName: input.threadName,
+        channelRole: input.channelRole,
+        startedAt: input.startedAt,
+      });
+    } catch (error) {
+      logger?.warn?.("publication.reconcile_failed", {
+        event: "publication.reconcile_failed",
+        folderId: input.folderId,
+        attemptId: claimed.id,
+        message:
+          error instanceof Error ? error.message.slice(0, 160) : "reconcile failed",
+      });
+      return skipped({
+        reason: "needs_reconcile",
+        folderId: input.folderId,
+        attempt: claimed,
+        errorCode: "persist_failed",
+      });
+    }
   }
 
   async function ensureThreadForEnrich(input: {
@@ -948,16 +1254,70 @@ export function createPublicationOrchestrator(
           errorCode: "idempotent_hit",
         });
       }
-      // already_reserved — retry Discord under same attempt
+      if (
+        reserve.attempt.status === "uncertain" &&
+        reserve.attempt.discordMessageId != null
+      ) {
+        const claimed = await publicationRepository.claimUncertainReconcile({
+          attemptId: reserve.attempt.id,
+          holderId: executionHolderId,
+          leaseMs: executionLeaseMs,
+          now: now(),
+        });
+        if (claimed === null) {
+          return skipped({
+            reason: "needs_reconcile",
+            folderId,
+            publication: reserve.publication,
+            attempt: reserve.attempt,
+            errorCode: "hold",
+          });
+        }
+        try {
+          const persisted = await publicationRepository.recordEnrichmentPublished({
+            folderId,
+            discordMessageId: claimed.discordMessageId!,
+            attemptId: claimed.id,
+            durationMs: Math.max(0, now().getTime() - startedAt),
+          });
+          await releaseDiscordExecution(claimed.id);
+          return {
+            kind: "enriched",
+            folderId,
+            threadMessageId: claimed.discordMessageId!,
+            publication: persisted.publication,
+            attempt: persisted.attempt,
+          };
+        } catch {
+          return skipped({
+            reason: "needs_reconcile",
+            folderId,
+            publication: reserve.publication,
+            attempt: claimed,
+            errorCode: "persist_failed",
+          });
+        }
+      }
+      // already_reserved without observed send — may retry Discord under same attempt
     }
 
     const attempt = reserve.attempt;
     const threadId = ensured.threadId;
 
+    if (attempt.status === "uncertain") {
+      return skipped({
+        reason: "needs_reconcile",
+        folderId,
+        publication: ensured.publication,
+        attempt,
+        errorCode: "persist_failed",
+      });
+    }
+
     const enrichClaimed = await claimDiscordExecution(attempt.id);
     if (enrichClaimed === null) {
       return skipped({
-        reason: "idempotent_hit",
+        reason: "needs_reconcile",
         folderId,
         publication: ensured.publication,
         attempt,
@@ -965,6 +1325,8 @@ export function createPublicationOrchestrator(
       });
     }
 
+    // Unarchive is read/mutate-state, not a new message create — failure here
+    // is definite-not-sent for the enrichment message itself.
     try {
       await discord.unarchiveThreadIfNeeded({ threadId });
     } catch (error) {
@@ -989,6 +1351,21 @@ export function createPublicationOrchestrator(
       });
     }
 
+    const enrichInFlight = await publicationRepository.markDiscordSendInFlight({
+      attemptId: attempt.id,
+      holderId: executionHolderId,
+      now: now(),
+    });
+    if (enrichInFlight === null) {
+      return failed({
+        folderId,
+        error: "persist_failed",
+        retryable: true,
+        publication: ensured.publication,
+        attempt: enrichClaimed,
+      });
+    }
+
     let threadMessageId: string;
     try {
       const sent = await discord.sendThreadMessage({
@@ -997,8 +1374,23 @@ export function createPublicationOrchestrator(
       });
       threadMessageId = sent.messageId;
     } catch (error) {
-      await releaseDiscordExecution(attempt.id);
       const mapped = mapPortError(error);
+      if (isAmbiguousDiscordSendFailure(mapped.code)) {
+        logger?.warn?.("publication.discord_outcome_uncertain", {
+          event: "publication.discord_outcome_uncertain",
+          folderId,
+          attemptId: attempt.id,
+          errorCode: mapped.code,
+          operation: "send_enrich",
+        });
+        return skipped({
+          reason: "needs_reconcile",
+          folderId,
+          publication: ensured.publication,
+          attempt: enrichInFlight,
+          errorCode: mapped.code,
+        });
+      }
       const recorded = await recordPortFailure({
         folderId,
         attemptId: attempt.id,
@@ -1016,6 +1408,12 @@ export function createPublicationOrchestrator(
       });
     }
 
+    const observed = await publicationRepository.markDiscordSendObserved({
+      attemptId: attempt.id,
+      discordMessageId: threadMessageId,
+      holderId: executionHolderId,
+    });
+
     try {
       const persisted = await publicationRepository.recordEnrichmentPublished({
         folderId,
@@ -1023,6 +1421,7 @@ export function createPublicationOrchestrator(
         attemptId: attempt.id,
         durationMs: Math.max(0, now().getTime() - startedAt),
       });
+      await releaseDiscordExecution(attempt.id);
       return {
         kind: "enriched",
         folderId,
@@ -1034,9 +1433,9 @@ export function createPublicationOrchestrator(
       return failed({
         folderId,
         error: "persist_failed",
-        retryable: false,
+        retryable: true,
         publication: ensured.publication,
-        attempt,
+        attempt: observed ?? attempt,
       });
     }
   }
@@ -1159,12 +1558,68 @@ export function createPublicationOrchestrator(
         return loaded.result;
       }
 
+      // Central editorial gate — last common step before new Discord content.
+      let gatedInput = input;
+      if (enforceEditorialGate) {
+        const operation =
+          input.decision === "enrich_thread_only" ? "enrich" : "publish";
+        const gate = await evaluateEditorialGateForFolder(
+          prisma,
+          folderId,
+          operation,
+          editorialGateConfig,
+          input.triggerArticleId,
+        );
+        if (gate.action === "reject") {
+          logPublication("publication.skipped_duplicate", {
+            dossierId: folderId,
+            reason: "freshness_rejected",
+            decisionCode: gate.code,
+            triggerArticleId: gate.triggerArticleId,
+            decisionMethod,
+          });
+          return skipped({
+            reason: "freshness_rejected",
+            folderId,
+            errorCode: "hold",
+          });
+        }
+        if (gate.action === "defer") {
+          const deferReason =
+            gate.code === "publication_disabled"
+              ? "publication_disabled"
+              : "burst_deferred";
+          logPublication("publication.skipped_duplicate", {
+            dossierId: folderId,
+            reason: deferReason,
+            decisionCode: gate.code,
+            triggerArticleId: gate.triggerArticleId,
+            decisionMethod,
+          });
+          return skipped({
+            reason: deferReason,
+            folderId,
+            errorCode: "hold",
+          });
+        }
+        // Prefer gate-derived date from persisted trigger article — never trust
+        // a caller-supplied usefulDate as proof of freshness.
+        if (gate.usefulDate !== null) {
+          gatedInput = {
+            ...input,
+            usefulDate: gate.usefulDate,
+            triggerArticleId: gate.triggerArticleId,
+          };
+        }
+      }
+
       const result =
-        input.decision === "publish"
-          ? await runPublish(input, loaded.folder)
-          : await runEnrich(input, loaded.folder);
+        gatedInput.decision === "publish"
+          ? await runPublish(gatedInput, loaded.folder)
+          : await runEnrich(gatedInput, loaded.folder);
 
       if (result.kind === "succeeded" || result.kind === "enriched") {
+        noteEditorialPublicationSuccess(burstGuard);
         logPublication("publication.succeeded", {
           publicationId: result.publication.id,
           dossierId: folderId,
@@ -1172,11 +1627,27 @@ export function createPublicationOrchestrator(
           kind: result.kind,
         });
       } else if (result.kind === "partial") {
+        // Main message already on Discord — counts toward burst.
+        noteEditorialPublicationSuccess(burstGuard);
         logPublication("publication.retry_scheduled", {
           publicationId: result.publication.id,
           dossierId: folderId,
           decisionMethod,
           retryable: result.retryable,
+          errorCode: result.errorCode,
+        });
+      } else if (
+        result.kind === "skipped" &&
+        result.reason === "needs_reconcile"
+      ) {
+        // Ambiguous Discord outcome (lost response / unavailable): may already
+        // have been accepted — consume burst so the cap cannot be bypassed.
+        noteEditorialPublicationSuccess(burstGuard);
+        logPublication("publication.skipped_duplicate", {
+          publicationId: result.publication?.id ?? null,
+          dossierId: folderId,
+          decisionMethod,
+          reason: result.reason,
           errorCode: result.errorCode,
         });
       } else if (result.kind === "failed") {
@@ -1205,7 +1676,23 @@ export function createPublicationOrchestrator(
     },
 
     async resume(folderId) {
-      return resumePartial(requireNonEmpty(folderId, "folderId"));
+      const id = requireNonEmpty(folderId, "folderId");
+      // Kill switch blocks technical repairs during safe redeploy.
+      if (enforceEditorialGate && publicationEnabled === false) {
+        logPublication("publication.skipped_duplicate", {
+          dossierId: id,
+          reason: "publication_disabled",
+          decisionCode: "publication_disabled",
+        });
+        return skipped({
+          reason: "publication_disabled",
+          folderId: id,
+          errorCode: "hold",
+        });
+      }
+      // Technical repair only (create_thread). Freshness does not apply —
+      // the main message already exists on Discord.
+      return resumePartial(id);
     },
   };
 }

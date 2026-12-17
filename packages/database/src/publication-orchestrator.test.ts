@@ -307,6 +307,28 @@ function createHarness(
         executionLeaseExpiresAt: new Date(Date.now() + leaseMs),
       }),
     ),
+    markDiscordSendInFlight: vi.fn(async ({ attemptId }) =>
+      attempt({
+        id: attemptId,
+        status: "uncertain",
+        discordMessageId: null,
+        discordThreadId: null,
+        retryable: true,
+      }),
+    ),
+    markDiscordSendObserved: vi.fn(async ({ attemptId, discordMessageId, discordThreadId }) =>
+      attempt({
+        id: attemptId,
+        status: "uncertain",
+        discordMessageId: discordMessageId ?? null,
+        discordThreadId: discordThreadId ?? null,
+        errorCode: "persist_failed",
+        retryable: true,
+      }),
+    ),
+    listUncertainAttempts: vi.fn(async () => []),
+    claimUncertainReconcile: vi.fn(async () => null),
+    countSuccessfulEditorialEmissionsSince: vi.fn(async () => 0),
     clearExecutionLease: vi.fn(async ({ attemptId }) =>
       attempt({ id: attemptId, status: "reserved", executionHolderId: null }),
     ),
@@ -353,6 +375,8 @@ function createHarness(
       ...overrides.builders,
     },
     now: () => new Date("2026-07-16T21:30:00.000Z"),
+    // Unit tests inject doubles without article memberships; gate covered elsewhere.
+    enforceEditorialGate: false,
   });
 
   return {
@@ -484,13 +508,14 @@ describe("createPublicationOrchestrator", () => {
     expect(h.publicationRepository.reservePublish).not.toHaveBeenCalled();
   });
 
-  it("Discord port error on sendMainMessage → failed + recordFailure", async () => {
+  it("definite Discord rejection (missing_permission) → failed + recordFailure", async () => {
     const h = createHarness({
       discord: {
         sendMainMessage: vi.fn(async () => {
           throw new DiscordPublicationPortError(
-            "discord_unavailable",
-            "gateway down",
+            "missing_permission",
+            "cannot send",
+            { retryable: false },
           );
         }),
       },
@@ -500,16 +525,40 @@ describe("createPublicationOrchestrator", () => {
 
     expect(result.kind).toBe("failed");
     if (result.kind !== "failed") return;
-    expect(result.error).toBe("discord_unavailable");
-    expect(result.retryable).toBe(true);
+    expect(result.error).toBe("missing_permission");
+    expect(result.retryable).toBe(false);
+    expect(h.publicationRepository.markDiscordSendInFlight).toHaveBeenCalled();
     expect(h.publicationRepository.recordFailure).toHaveBeenCalledWith(
       expect.objectContaining({
-        errorCode: "discord_unavailable",
-        retryable: true,
+        errorCode: "missing_permission",
+        retryable: false,
         markFolderFailed: true,
       }),
     );
     expect(h.discord.startThread).not.toHaveBeenCalled();
+  });
+
+  it("ambiguous Discord failure (unavailable) → needs_reconcile, no blind retry", async () => {
+    const h = createHarness({
+      discord: {
+        sendMainMessage: vi.fn(async () => {
+          throw new DiscordPublicationPortError(
+            "discord_unavailable",
+            "gateway down",
+            { retryable: true },
+          );
+        }),
+      },
+    });
+
+    const result = await h.orchestrator.process(publishInput());
+    expect(result.kind).toBe("skipped");
+    if (result.kind === "skipped") {
+      expect(result.reason).toBe("needs_reconcile");
+      expect(result.errorCode).toBe("discord_unavailable");
+    }
+    expect(h.publicationRepository.recordFailure).not.toHaveBeenCalled();
+    expect(h.publicationRepository.clearExecutionLease).not.toHaveBeenCalled();
   });
 
   it("succès partiel: message OK, startThread KO → partial", async () => {
@@ -796,5 +845,109 @@ describe("createPublicationOrchestrator", () => {
     if (result.kind !== "failed") return;
     expect(result.error).toBe("precondition_failed");
     expect(h.discord.sendMainMessage).not.toHaveBeenCalled();
+  });
+
+  it("lost Discord response (timeout) → uncertain in-flight, no auto-resend", async () => {
+    const h = createHarness({
+      discord: {
+        sendMainMessage: vi.fn(async () => {
+          throw new DiscordPublicationPortError(
+            "discord_timeout",
+            "response lost",
+            { retryable: true },
+          );
+        }),
+      },
+    });
+
+    const first = await h.orchestrator.process(publishInput());
+    expect(first.kind).toBe("skipped");
+    if (first.kind === "skipped") {
+      expect(first.reason).toBe("needs_reconcile");
+      expect(first.errorCode).toBe("discord_timeout");
+    }
+    expect(h.publicationRepository.markDiscordSendInFlight).toHaveBeenCalled();
+    expect(h.discord.sendMainMessage).toHaveBeenCalledOnce();
+    // Must not mark a retryable failed reserved attempt for blind re-send.
+    expect(h.publicationRepository.recordFailure).not.toHaveBeenCalled();
+    expect(h.publicationRepository.clearExecutionLease).not.toHaveBeenCalled();
+
+    // Second execution: claimExecution refuses uncertain → no Discord call.
+    h.publicationRepository.reservePublish = vi.fn(async () => ({
+      kind: "idempotent_hit" as const,
+      publication: publication({ status: "pending" }),
+      attempt: attempt({
+        status: "uncertain",
+        discordMessageId: null,
+        retryable: true,
+      }),
+      reason: "already_reserved" as const,
+    }));
+    h.publicationRepository.claimUncertainReconcile = vi.fn(async () => null);
+    const second = await h.orchestrator.process(publishInput());
+    expect(second.kind).toBe("skipped");
+    expect(h.discord.sendMainMessage).toHaveBeenCalledOnce();
+  });
+
+  it("does not call Discord when markDiscordSendInFlight fails (PG down)", async () => {
+    const h = createHarness({
+      publicationRepo: {
+        markDiscordSendInFlight: vi.fn(async () => null),
+      },
+    });
+    const result = await h.orchestrator.process(publishInput());
+    expect(result.kind).toBe("failed");
+    if (result.kind === "failed") {
+      expect(result.error).toBe("persist_failed");
+    }
+    expect(h.discord.sendMainMessage).not.toHaveBeenCalled();
+  });
+
+  it("crash window: Discord send OK but persist fails → uncertain + no re-send lease clear", async () => {
+    const h = createHarness({
+      publicationRepo: {
+        recordMainPublicationSuccess: vi.fn(async () => {
+          throw new Error("postgres unavailable");
+        }),
+      },
+    });
+
+    const result = await h.orchestrator.process(publishInput());
+
+    expect(result.kind).toBe("partial");
+    if (result.kind !== "partial") return;
+    expect(result.mainMessageId).toBe("msg_1");
+    expect(result.errorCode).toBe("persist_failed");
+    expect(result.retryable).toBe(true);
+    expect(h.discord.sendMainMessage).toHaveBeenCalledOnce();
+    expect(h.publicationRepository.markDiscordSendObserved).toHaveBeenCalledWith(
+      expect.objectContaining({ discordMessageId: "msg_1" }),
+    );
+    // Lease must not be cleared — blocks concurrent re-send of the same main message.
+    expect(h.publicationRepository.clearExecutionLease).not.toHaveBeenCalled();
+
+    // Second process with same holder must not claim a reserved send again once uncertain.
+    h.publicationRepository.reservePublish = vi.fn(async () => ({
+      kind: "idempotent_hit" as const,
+      publication: publication({
+        status: "pending",
+        channelId: null,
+        mainMessageId: null,
+      }),
+      attempt: attempt({
+        status: "uncertain",
+        discordMessageId: "msg_1",
+        errorCode: "persist_failed",
+        retryable: true,
+      }),
+      reason: "already_reserved" as const,
+    }));
+    h.publicationRepository.claimUncertainReconcile = vi.fn(async () => null);
+    const second = await h.orchestrator.process(publishInput());
+    expect(second.kind).toBe("skipped");
+    if (second.kind === "skipped") {
+      expect(second.reason).toBe("needs_reconcile");
+    }
+    expect(h.discord.sendMainMessage).toHaveBeenCalledOnce();
   });
 });

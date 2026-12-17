@@ -55,8 +55,14 @@ export interface PublicationOrchestrationInput {
   /**
    * Date utile (article primary `publishedAt` ou `lastActivityAt`).
    * Défaut : `folder.lastActivityAt` si omise.
+   * Never used as proof of editorial freshness — the gate loads persisted dates.
    */
   readonly usefulDate?: string | Date;
+  /**
+   * Article that triggered this editorial operation. Required for enrich;
+   * recommended for publish. Gate verifies membership + freshness on this id.
+   */
+  readonly triggerArticleId?: string | null;
   /** Decision method for structured publication logs. */
   readonly decisionMethod?: "llm_analysis" | "deterministic_fallback";
 }
@@ -65,7 +71,11 @@ export type PublicationOrchestrationSkipReason =
   | "hold"
   | "reject_editorial"
   | "idempotent_hit"
-  | "folder_closed";
+  | "folder_closed"
+  | "freshness_rejected"
+  | "burst_deferred"
+  | "publication_disabled"
+  | "needs_reconcile";
 
 /**
  * Résultat déterministe d’une commande de publication (gel 008.1A §19).

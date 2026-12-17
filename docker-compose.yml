@@ -46,7 +46,8 @@ services:
       start_period: 10s
 
   bot:
-    image: node:26.12.1-bookworm
+    # Node.js 26 LTS 'Lithium' — security-patched line (26.15.1 as of 2026-12-17)
+    image: node:26.15.1-bookworm
     container_name: radar-ia-bot
     working_dir: /app
     restart: unless-stopped
@@ -73,10 +74,24 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # Functional heartbeat: bot writes /tmp/radar-ia-bot-healthy when Discord is ready.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const fs=require('fs');const p='/tmp/radar-ia-bot-healthy';try{const t=Number(fs.readFileSync(p,'utf8'));process.exit(Date.now()-t<3*60*1000?0:1)}catch{process.exit(1)}",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
 
   worker:
     profiles: ["worker"]
-    image: node:26.12.1-bookworm
+    # Node.js 26 LTS 'Lithium' — keep bot/worker images aligned
+    image: node:26.15.1-bookworm
     container_name: radar-ia-worker
     working_dir: /app
     restart: unless-stopped
@@ -105,12 +120,29 @@ services:
       WORKER_HOLDER_PREFIX: ${WORKER_HOLDER_PREFIX:-worker}
       RAW_FEED_RETENTION_PER_SOURCE: ${RAW_FEED_RETENTION_PER_SOURCE:-20}
       RAW_FEED_RETENTION_DAYS: ${RAW_FEED_RETENTION_DAYS:-30}
+      EDITORIAL_FRESHNESS_MAX_AGE_HOURS: ${EDITORIAL_FRESHNESS_MAX_AGE_HOURS:-168}
+      EDITORIAL_MISSING_DATE_POLICY: ${EDITORIAL_MISSING_DATE_POLICY:-reject}
+      EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE: ${EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE:-5}
+      EDITORIAL_PUBLICATION_ENABLED: ${EDITORIAL_PUBLICATION_ENABLED:-true}
     volumes:
       - ./:/app:ro
     command: ["npm", "run", "start", "-w", "@radar-ia/worker"]
     depends_on:
       postgres:
         condition: service_healthy
+    # Functional heartbeat file written by the worker after each successful cycle tick.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const fs=require('fs');const p='/tmp/radar-ia-worker-healthy';try{const t=Number(fs.readFileSync(p,'utf8'));process.exit(Date.now()-t<20*60*1000?0:1)}catch{process.exit(1)}",
+        ]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
 
 networks:
   radar-ia:
