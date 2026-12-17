@@ -966,7 +966,7 @@ Voir **§9 Roadmap des versions** (tableau de pilotage officiel + critères de p
 - **P1 kill switch** : `EDITORIAL_PUBLICATION_ENABLED` (défaut true) ; defer (pas rejet définitif) ; bloque aussi resume technique en redeploy.
 - **Docs** : procédure 13 étapes corrigée (source .env, BACKUP_DIR unique, gzip -t, npm/prisma via `node:26.15.1`, `--force-recreate`, kill switch).
 - **Tests** : database 216 (dont 2 PG) ; shared 58 ; typecheck/build OK. Migrations appliquées sur PG 16 local.
-- **SHA** : à renseigner au tip après push (branche `cursor/editorial-freshness-guard-c54d`).
+- **SHA soumis à nouvelle revue indépendante** : `2f7dc88` (branche `cursor/editorial-freshness-guard-c54d`, PR #2).
 
 ## 2026-12-17 — fix(editorial): PR #2 correctifs post-revue indépendante (NO-GO)
 
