@@ -219,18 +219,21 @@ docker compose up -d --force-recreate postgres bot
 | Cycle publish/enrich | Oui (article déclencheur) | Oui (reset / cycle) | Oui | Early check + drain |
 | Drain deferral | Re-check trigger | Budget restant | Oui | Expire TTL d’abord |
 | Resume partial | Exempt fraîcheur | N/A | **Oui (bloqué si OFF)** | Réparation technique |
-| Catch-up / admin | Oui + trigger | Via pipeline/admin | Oui | Pas de contournement |
+| Catch-up / admin | Oui + trigger | Oui (budget catch-up = `EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE`) | Oui | Pas de contournement |
 | Neutralize backlog | N/A | N/A | N/A | MatchingDecision only |
 
 ## Réconciliation Discord / PostgreSQL
 
-1. Envoi Discord accepté → `markDiscordSendObserved` → statut `uncertain` + snowflake.
-2. Persist FolderPublication → `succeeded`.
-3. Si persist échoue : **pas de renvoi** ; `claimExecution` ignore `uncertain` ; réconciliation via `claimUncertainReconcile`.
-4. Aucune suppression automatique de message Discord.
+1. **Avant** tout I/O Discord créateur : `markDiscordSendInFlight` → statut `uncertain` (si PG KO ici → **aucun** appel Discord).
+2. Discord accepte → `markDiscordSendObserved` → snowflake sur l’attempt `uncertain`.
+3. Persist FolderPublication → `succeeded`.
+4. Réponse Discord perdue / timeout / unavailable / unknown → attempt reste `uncertain` ; **pas de renvoi** (`claimExecution` ignore `uncertain`) ; réconciliation via `claimUncertainReconcile` uniquement.
+5. Échec Discord **défini** (ex. `missing_permission`, `discord_rate_limited`) → `recordFailure` (peut retenter).
+6. Aucune suppression automatique de message Discord.
 
 ## Budget anti-rafale
 
 - Reset au début de chaque `runCycle` (même instance longue durée).
 - Seed depuis les succès DB récents (fenêtre ≈ intervalle worker) anti-rafale au redémarrage.
-- Une seule source de comptage : `PipelineOrchestrator`.
+- Cycle worker : comptage exclusif dans `PipelineOrchestrator` (le publication orchestrator du worker **ne** reçoit **pas** le guard — anti double-compte).
+- Catch-up : même plafond `EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE`, guard partagé exécution + publication orchestrator ; stop dès saturation.

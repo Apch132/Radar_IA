@@ -347,6 +347,7 @@ function createPublicationRepoDouble(
     listRetryableAttempts: vi.fn(async () => []),
     listPublicationsNeedingResume: vi.fn(async () => needing),
     claimExecution: vi.fn(async () => null),
+    markDiscordSendInFlight: vi.fn(async () => null),
     markDiscordSendObserved: vi.fn(async () => null),
     listUncertainAttempts: vi.fn(async () => []),
     claimUncertainReconcile: vi.fn(async () => null),

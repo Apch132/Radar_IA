@@ -193,6 +193,18 @@ function isRetryablePortCode(code: PublicationErrorCode): boolean {
   );
 }
 
+/**
+ * Failures where Discord may already have accepted the message (lost response,
+ * mid-flight disconnect). Must NOT auto-resend — leave attempt `uncertain`.
+ */
+function isAmbiguousDiscordSendFailure(code: PublicationErrorCode): boolean {
+  return (
+    code === "discord_timeout" ||
+    code === "discord_unavailable" ||
+    code === "unknown"
+  );
+}
+
 function mapPortError(error: unknown): {
   code: PublicationErrorCode;
   retryable: boolean;
@@ -447,6 +459,19 @@ export function createPublicationOrchestrator(
         ? threadReserve.attempt.id
         : threadReserve.attempt.id;
 
+    if (threadReserve.attempt.status === "uncertain") {
+      return {
+        kind: "partial" as const,
+        folderId: input.folderId,
+        mainMessageId: input.mainMessageId,
+        pending: "thread" as const,
+        publication: threadReserve.publication,
+        attempt: threadReserve.attempt,
+        errorCode: "persist_failed" as const,
+        retryable: false,
+      };
+    }
+
     const threadClaimed = await claimDiscordExecution(threadAttemptId);
     if (threadClaimed === null) {
       return {
@@ -457,6 +482,23 @@ export function createPublicationOrchestrator(
         publication: threadReserve.publication,
         attempt: threadReserve.attempt,
         errorCode: "hold" as const,
+        retryable: true,
+      };
+    }
+
+    const threadInFlight = await publicationRepository.markDiscordSendInFlight({
+      attemptId: threadAttemptId,
+      holderId: executionHolderId,
+    });
+    if (threadInFlight === null) {
+      return {
+        kind: "partial" as const,
+        folderId: input.folderId,
+        mainMessageId: input.mainMessageId,
+        pending: "thread" as const,
+        publication: threadReserve.publication,
+        attempt: threadClaimed,
+        errorCode: "persist_failed" as const,
         retryable: true,
       };
     }
@@ -510,12 +552,30 @@ export function createPublicationOrchestrator(
           publication: publication!,
           attempt: observedThread,
           errorCode: "persist_failed",
-          retryable: true,
+          retryable: false,
         };
       }
     } catch (error) {
-      await releaseDiscordExecution(threadAttemptId);
       const mapped = mapPortError(error);
+      if (isAmbiguousDiscordSendFailure(mapped.code)) {
+        logger?.warn?.("publication.discord_outcome_uncertain", {
+          event: "publication.discord_outcome_uncertain",
+          folderId: input.folderId,
+          attemptId: threadAttemptId,
+          errorCode: mapped.code,
+          operation: "create_thread",
+        });
+        return {
+          kind: "partial",
+          folderId: input.folderId,
+          mainMessageId: input.mainMessageId,
+          pending: "thread",
+          publication: threadReserve.publication,
+          attempt: threadInFlight,
+          errorCode: mapped.code,
+          retryable: false,
+        };
+      }
       const recorded = await recordPortFailure({
         folderId: input.folderId,
         attemptId: threadAttemptId,
@@ -771,6 +831,27 @@ export function createPublicationOrchestrator(
       });
     }
 
+    // Persist uncertain BEFORE Discord I/O so a lost response cannot leave a
+    // re-sendable reserved attempt. If PG is down here, do not call Discord.
+    const inFlight = await publicationRepository.markDiscordSendInFlight({
+      attemptId: attempt.id,
+      holderId: executionHolderId,
+    });
+    if (inFlight === null) {
+      logger?.warn?.("publication.mark_in_flight_failed", {
+        event: "publication.mark_in_flight_failed",
+        folderId,
+        attemptId: attempt.id,
+      });
+      return failed({
+        folderId,
+        error: "persist_failed",
+        retryable: true,
+        publication: publicationAfterReserve,
+        attempt: claimed,
+      });
+    }
+
     let messageId: string;
     try {
       const sent = await discord.sendMainMessage({
@@ -779,8 +860,25 @@ export function createPublicationOrchestrator(
       });
       messageId = sent.messageId;
     } catch (error) {
-      await releaseDiscordExecution(attempt.id);
       const mapped = mapPortError(error);
+      if (isAmbiguousDiscordSendFailure(mapped.code)) {
+        // Discord may have accepted the message — never auto-resend.
+        logger?.warn?.("publication.discord_outcome_uncertain", {
+          event: "publication.discord_outcome_uncertain",
+          folderId,
+          attemptId: attempt.id,
+          errorCode: mapped.code,
+          operation: "send_main",
+        });
+        return skipped({
+          reason: "needs_reconcile",
+          folderId,
+          publication: publicationAfterReserve,
+          attempt: inFlight,
+          errorCode: mapped.code,
+        });
+      }
+      // Definite not-sent: fail the uncertain attempt so a later reserve can retry.
       const recorded = await recordPortFailure({
         folderId,
         attemptId: attempt.id,
@@ -798,7 +896,7 @@ export function createPublicationOrchestrator(
       });
     }
 
-    // Mark Discord acceptance immediately — blocks blind re-send even if PG fails.
+    // Attach observed snowflake (attempt already uncertain from in-flight).
     const observed = await publicationRepository.markDiscordSendObserved({
       attemptId: attempt.id,
       discordMessageId: messageId,
@@ -1225,6 +1323,8 @@ export function createPublicationOrchestrator(
       });
     }
 
+    // Unarchive is read/mutate-state, not a new message create — failure here
+    // is definite-not-sent for the enrichment message itself.
     try {
       await discord.unarchiveThreadIfNeeded({ threadId });
     } catch (error) {
@@ -1249,6 +1349,20 @@ export function createPublicationOrchestrator(
       });
     }
 
+    const enrichInFlight = await publicationRepository.markDiscordSendInFlight({
+      attemptId: attempt.id,
+      holderId: executionHolderId,
+    });
+    if (enrichInFlight === null) {
+      return failed({
+        folderId,
+        error: "persist_failed",
+        retryable: true,
+        publication: ensured.publication,
+        attempt: enrichClaimed,
+      });
+    }
+
     let threadMessageId: string;
     try {
       const sent = await discord.sendThreadMessage({
@@ -1257,8 +1371,23 @@ export function createPublicationOrchestrator(
       });
       threadMessageId = sent.messageId;
     } catch (error) {
-      await releaseDiscordExecution(attempt.id);
       const mapped = mapPortError(error);
+      if (isAmbiguousDiscordSendFailure(mapped.code)) {
+        logger?.warn?.("publication.discord_outcome_uncertain", {
+          event: "publication.discord_outcome_uncertain",
+          folderId,
+          attemptId: attempt.id,
+          errorCode: mapped.code,
+          operation: "send_enrich",
+        });
+        return skipped({
+          reason: "needs_reconcile",
+          folderId,
+          publication: ensured.publication,
+          attempt: enrichInFlight,
+          errorCode: mapped.code,
+        });
+      }
       const recorded = await recordPortFailure({
         folderId,
         attemptId: attempt.id,

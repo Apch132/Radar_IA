@@ -107,8 +107,17 @@ export interface PublicationRepository {
   }): Promise<PublicationAttemptRecord | null>;
 
   /**
-   * After Discord accepts a send but before FolderPublication persist succeeds:
-   * mark the attempt `uncertain` with the observed snowflake(s). Blocks re-send.
+   * BEFORE calling Discord: flip reserved → uncertain so a lost response or
+   * crash cannot leave a re-sendable reserved attempt. Must succeed before I/O.
+   */
+  markDiscordSendInFlight(input: {
+    attemptId: string;
+    holderId: string;
+  }): Promise<PublicationAttemptRecord | null>;
+
+  /**
+   * After Discord accepts a send (or to attach snowflakes to an in-flight
+   * uncertain attempt): persist observed snowflake(s). Blocks re-send.
    */
   markDiscordSendObserved(input: {
     attemptId: string;
@@ -890,10 +899,26 @@ export function createPublicationRepository(
           idempotencyKey: input.idempotencyKey,
         });
 
-        if (current.status !== "reserved" && current.status !== "failed") {
+        // `uncertain` may be aborted only when we know Discord did not create
+        // a message (definite pre-accept failure). Ambiguous outcomes must stay
+        // uncertain for manual reconcile — never auto-resend.
+        if (
+          current.status !== "reserved" &&
+          current.status !== "failed" &&
+          current.status !== "uncertain"
+        ) {
           throw new PublicationPersistenceError(
             "inconsistent_state",
             `Cannot record failure on attempt ${current.id} with status ${current.status}`,
+          );
+        }
+        if (
+          current.status === "uncertain" &&
+          (current.discordMessageId !== null || current.discordThreadId !== null)
+        ) {
+          throw new PublicationPersistenceError(
+            "inconsistent_state",
+            `Cannot fail uncertain attempt ${current.id} that already observed Discord IDs`,
           );
         }
 
@@ -906,6 +931,8 @@ export function createPublicationRepository(
             nextAttemptAt: input.nextAttemptAt ?? null,
             durationMs: input.durationMs ?? null,
             attemptedAt: new Date(),
+            executionHolderId: null,
+            executionLeaseExpiresAt: null,
           },
         })) as PublicationAttemptRow;
 
@@ -1057,6 +1084,42 @@ export function createPublicationRepository(
         where: { id: input.attemptId },
       })) as PublicationAttemptRow | null;
       return row === null ? null : mapAttempt(row);
+    },
+
+    async markDiscordSendInFlight(input) {
+      assertNonEmpty(input.attemptId, "attemptId");
+      assertNonEmpty(input.holderId, "holderId");
+
+      const existing = (await prisma.publicationAttempt.findUnique({
+        where: { id: input.attemptId },
+      })) as PublicationAttemptRow | null;
+      if (existing === null) {
+        return null;
+      }
+      if (
+        existing.executionHolderId !== null &&
+        existing.executionHolderId !== input.holderId
+      ) {
+        return null;
+      }
+      if (existing.status === "uncertain") {
+        // Already in-flight / observed — do not downgrade; safe to proceed.
+        return mapAttempt(existing);
+      }
+      if (existing.status !== "reserved") {
+        return null;
+      }
+
+      const updated = (await prisma.publicationAttempt.update({
+        where: { id: input.attemptId },
+        data: {
+          status: "uncertain",
+          errorCode: null,
+          retryable: true,
+          executionHolderId: input.holderId,
+        },
+      })) as PublicationAttemptRow;
+      return mapAttempt(updated);
     },
 
     async markDiscordSendObserved(input) {

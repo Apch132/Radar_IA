@@ -10,7 +10,11 @@ import {
   createPublicationOrchestrator,
   createPublicationRepository,
 } from "@radar-ia/database";
-import { evaluateArticleFreshness } from "@radar-ia/shared";
+import {
+  createEditorialBurstGuard,
+  evaluateArticleFreshness,
+  evaluateBurstGuard,
+} from "@radar-ia/shared";
 import { Client, GatewayIntentBits } from "discord.js";
 
 export const CATCH_UP_SOURCE_IDS = [
@@ -71,6 +75,11 @@ export type RunCatchUpOptions = {
   readonly write?: (line: string) => void;
   /** Injection point for tests / custom orchestration. */
   readonly reanalyze?: (folderId: string) => Promise<void>;
+  /**
+   * Optional shared burst guard (tests / custom runners). When omitted on
+   * execute, catch-up creates one from EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE.
+   */
+  readonly editorialBurstGuard?: ReturnType<typeof createEditorialBurstGuard>;
 };
 
 function date(value: Date | string | undefined): Date | undefined {
@@ -185,17 +194,33 @@ export async function runCatchUp(
   }
 
   if (options.execute === true) {
+    // Same per-run budget as the worker cycle — catch-up must not flood Discord.
+    const editorialBurstGuard =
+      options.editorialBurstGuard ??
+      createEditorialBurstGuard(cfg.editorial.maxPublicationsPerCycle);
     const reanalyze =
       options.reanalyze ??
-      (await buildDefaultReanalyze(cfg, prisma as never));
+      (await buildDefaultReanalyze(cfg, prisma as never, editorialBurstGuard));
     const uniqueFolders = [...new Set(candidates.map((c) => c.folderId))];
     write(
       JSON.stringify({
         event: "catch_up.execute",
         folderCount: uniqueFolders.length,
+        maxPublicationsPerCycle: editorialBurstGuard.maxPublicationsPerCycle,
       }),
     );
     for (const folderId of uniqueFolders) {
+      if (!evaluateBurstGuard(editorialBurstGuard).ok) {
+        write(
+          JSON.stringify({
+            event: "catch_up.burst_suspended",
+            folderId,
+            maxPublicationsPerCycle: editorialBurstGuard.maxPublicationsPerCycle,
+            publicationsThisCycle: editorialBurstGuard.publicationsThisCycle,
+          }),
+        );
+        break;
+      }
       await reanalyze(folderId);
       write(
         JSON.stringify({
@@ -216,6 +241,7 @@ export async function runCatchUp(
 async function buildDefaultReanalyze(
   cfg: Config,
   prisma: ReturnType<typeof createPrismaClient>,
+  editorialBurstGuard: ReturnType<typeof createEditorialBurstGuard>,
 ): Promise<(folderId: string) => Promise<void>> {
   const ollamaClient = createOllamaAnalysisClient({
     config: {
@@ -252,6 +278,7 @@ async function buildDefaultReanalyze(
       editorialFreshnessMaxAgeMs: cfg.editorial.freshnessMaxAgeMs,
       editorialMissingDatePolicy: cfg.editorial.missingDatePolicy,
       editorialPublicationEnabled: cfg.editorial.publicationEnabled,
+      editorialBurstGuard,
       enforceEditorialGate: true,
     });
   }

@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { createConfig } from "@radar-ia/config";
+import {
+  createEditorialBurstGuard,
+  recordSuccessfulPublication,
+} from "@radar-ia/shared";
 
 import { runCatchUp } from "./catch-up.js";
 
@@ -117,5 +121,84 @@ describe("runCatchUp", () => {
     });
     expect(reanalyze).toHaveBeenCalledTimes(1);
     expect(reanalyze).toHaveBeenCalledWith("folder-1");
+  });
+
+  it("honors the worker anti-burst budget and stops execute early", async () => {
+    const articles = [
+      {
+        id: "folder-a",
+        status: "open",
+        folderPublication: null,
+        articles: [
+          {
+            article: {
+              id: "a1",
+              sourceId: "qwen-blog",
+              publishedAt: recent,
+              title: "A",
+            },
+          },
+        ],
+      },
+      {
+        id: "folder-b",
+        status: "open",
+        folderPublication: null,
+        articles: [
+          {
+            article: {
+              id: "b1",
+              sourceId: "openai-news",
+              publishedAt: recent,
+              title: "B",
+            },
+          },
+        ],
+      },
+      {
+        id: "folder-c",
+        status: "open",
+        folderPublication: null,
+        articles: [
+          {
+            article: {
+              id: "c1",
+              sourceId: "anthropic-news",
+              publishedAt: recent,
+              title: "C",
+            },
+          },
+        ],
+      },
+    ];
+    const burstGuard = createEditorialBurstGuard(2);
+    const reanalyze = vi.fn(async () => {
+      recordSuccessfulPublication(burstGuard);
+    });
+    const write = vi.fn();
+
+    await runCatchUp({
+      prisma: {
+        newsFolder: {
+          findMany: vi.fn(async () => articles),
+        },
+      },
+      execute: true,
+      reanalyze,
+      editorialBurstGuard: burstGuard,
+      config: createConfig({
+        DATABASE_URL: "postgresql://radar:test@localhost:5432/radar_ia",
+        OLLAMA_MODEL: "ministral-3:3b",
+        EDITORIAL_FRESHNESS_MAX_AGE_HOURS: "168",
+        EDITORIAL_MISSING_DATE_POLICY: "reject",
+        EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE: "2",
+      }),
+      write,
+    });
+
+    expect(reanalyze).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenCalledWith(
+      expect.stringContaining('"event":"catch_up.burst_suspended"'),
+    );
   });
 });

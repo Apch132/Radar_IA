@@ -10,11 +10,11 @@ Mémoire officielle et tableau de bord de pilotage.
 | ------------------------------ | ------------------------------------------------ |
 | **Projet**                     | Radar IA                                         |
 | **Version**                    | 1.0                                              |
-| **Statut**                     | PR #2 — 3e passe corrective post NO-GO (b3df82a) |
-| **Module en cours**            | Editorial safety (burst reset, uncertain, kill switch) |
+| **Statut**                     | PR #2 — 4e passe (risques résiduels P0/P1)        |
+| **Module en cours**            | Editorial safety (in-flight uncertain, catch-up burst) |
 | **Prochaine étape officielle** | Nouvelle revue indépendante avant déploiement    |
 | **Avancement global**          | 100 % roadmap 001–009 ; module 010 clôturé       |
-| **Dernière sync documentaire** | 2026-12-17 — PR #2 3e passe P0/P1                |
+| **Dernière sync documentaire** | 2026-12-17 — PR #2 4e passe P0/P1                |
 
 
 ```
@@ -955,6 +955,14 @@ Voir **§9 Roadmap des versions** (tableau de pilotage officiel + critères de p
 # 32. Journal
 
 
+
+## 2026-12-17 — fix(editorial): PR #2 4e passe (risques résiduels post-3e)
+
+- **Contexte** : après tip `721a2b0` / code `2f7dc88`, deux risques restants (revue) : (P0) réponse Discord perdue / PG KO avant `markDiscordSendObserved` → tentative encore `reserved` réessayable ; (P1) catch-up sans budget anti-rafale.
+- **P0** : `markDiscordSendInFlight` **avant** tout I/O Discord créateur (main / thread / enrich) ; si PG indisponible → aucun appel Discord ; timeout / unavailable / unknown → `needs_reconcile` (pas `recordFailure` / pas clear lease) ; échecs définis (`missing_permission`, `rate_limited`) → failure retryable ou non.
+- **P1** : catch-up crée le même plafond `EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE`, le partage avec l’orchestrateur publication, et **casse** la boucle execute dès saturation (test unitaire).
+- **Tests** : database integration + unit (lost response, PG down before Discord, ambiguous unavailable, catch-up burst) ; worker catch-up burst ; typecheck/build OK.
+- **SHA soumis à nouvelle revue indépendante** : `c4e5646` (branche `cursor/editorial-freshness-guard-c54d`, PR #2).
 
 ## 2026-12-17 — fix(editorial): PR #2 3e passe (NO-GO sur `b3df82a`)
 
