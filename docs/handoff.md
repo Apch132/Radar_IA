@@ -962,7 +962,7 @@ Voir **§9 Roadmap des versions** (tableau de pilotage officiel + critères de p
 - **P0** : `markDiscordSendInFlight` **avant** tout I/O Discord créateur (main / thread / enrich) ; si PG indisponible → aucun appel Discord ; timeout / unavailable / unknown → `needs_reconcile` (pas `recordFailure` / pas clear lease) ; échecs définis (`missing_permission`, `rate_limited`) → failure retryable ou non.
 - **P1** : catch-up crée le même plafond `EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE`, le partage avec l’orchestrateur publication, et **casse** la boucle execute dès saturation (test unitaire).
 - **Tests** : database integration + unit (lost response, PG down before Discord, ambiguous unavailable, catch-up burst) ; worker catch-up burst ; typecheck/build OK.
-- **SHA soumis à nouvelle revue indépendante** : `c4e5646` (branche `cursor/editorial-freshness-guard-c54d`, PR #2).
+- **SHA soumis à nouvelle revue indépendante** : `44d87a2` (branche `cursor/editorial-freshness-guard-c54d`, PR #2).
 
 ## 2026-12-17 — fix(editorial): PR #2 3e passe (NO-GO sur `b3df82a`)
 
