@@ -107,12 +107,15 @@ export interface PublicationRepository {
   }): Promise<PublicationAttemptRecord | null>;
 
   /**
-   * BEFORE calling Discord: flip reserved → uncertain so a lost response or
+   * BEFORE calling Discord: atomic reserved → uncertain so a lost response or
    * crash cannot leave a re-sendable reserved attempt. Must succeed before I/O.
+   * Only the holder with a still-valid lease wins; already-uncertain returns null
+   * (do not grant a second send right).
    */
   markDiscordSendInFlight(input: {
     attemptId: string;
     holderId: string;
+    now?: Date;
   }): Promise<PublicationAttemptRecord | null>;
 
   /**
@@ -150,7 +153,8 @@ export interface PublicationRepository {
   }): Promise<PublicationAttemptRecord | null>;
 
   /**
-   * Count successful publish/enrich attempts since `since` (restart-safe burst seed).
+   * Count publish/enrich attempts that consumed (or may have consumed) a Discord
+   * emission since `since` — `succeeded` and `uncertain` (restart-safe burst seed).
    */
   countSuccessfulEditorialEmissionsSince(since: Date): Promise<number>;
 }
@@ -1089,37 +1093,35 @@ export function createPublicationRepository(
     async markDiscordSendInFlight(input) {
       assertNonEmpty(input.attemptId, "attemptId");
       assertNonEmpty(input.holderId, "holderId");
+      const now = input.now ?? new Date();
 
-      const existing = (await prisma.publicationAttempt.findUnique({
-        where: { id: input.attemptId },
-      })) as PublicationAttemptRow | null;
-      if (existing === null) {
-        return null;
-      }
-      if (
-        existing.executionHolderId !== null &&
-        existing.executionHolderId !== input.holderId
-      ) {
-        return null;
-      }
-      if (existing.status === "uncertain") {
-        // Already in-flight / observed — do not downgrade; safe to proceed.
-        return mapAttempt(existing);
-      }
-      if (existing.status !== "reserved") {
-        return null;
-      }
-
-      const updated = (await prisma.publicationAttempt.update({
-        where: { id: input.attemptId },
+      // Atomic conditional flip: concurrent callers cannot both obtain send right.
+      // Requires reserved + matching holder + non-expired lease (or null lease).
+      // Already-uncertain / wrong holder / expired lease → count 0 → deny Discord.
+      const flipped = await prisma.publicationAttempt.updateMany({
+        where: {
+          id: input.attemptId,
+          status: "reserved",
+          executionHolderId: input.holderId,
+          OR: [
+            { executionLeaseExpiresAt: null },
+            { executionLeaseExpiresAt: { gt: now } },
+          ],
+        },
         data: {
           status: "uncertain",
           errorCode: null,
           retryable: true,
           executionHolderId: input.holderId,
         },
-      })) as PublicationAttemptRow;
-      return mapAttempt(updated);
+      });
+      if (flipped.count === 0) {
+        return null;
+      }
+      const row = (await prisma.publicationAttempt.findUnique({
+        where: { id: input.attemptId },
+      })) as PublicationAttemptRow | null;
+      return row === null ? null : mapAttempt(row);
     },
 
     async markDiscordSendObserved(input) {
@@ -1211,9 +1213,11 @@ export function createPublicationRepository(
     },
 
     async countSuccessfulEditorialEmissionsSince(since) {
+      // Include `uncertain`: Discord may already have accepted — must consume
+      // burst budget so ambiguous outcomes cannot flood the cap forever.
       return prisma.publicationAttempt.count({
         where: {
-          status: "succeeded",
+          status: { in: ["succeeded", "uncertain"] },
           kind: { in: ["publish", "enrich"] },
           attemptedAt: { gte: since },
         },

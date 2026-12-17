@@ -14,8 +14,12 @@ import {
   createEditorialBurstGuard,
   evaluateArticleFreshness,
   evaluateBurstGuard,
+  seedEditorialBurstGuard,
 } from "@radar-ia/shared";
 import { Client, GatewayIntentBits } from "discord.js";
+
+/** Window used to seed catch-up burst from durable DB (aligned with worker). */
+const CATCH_UP_BURST_SEED_WINDOW_MS = 15 * 60_000;
 
 export const CATCH_UP_SOURCE_IDS = [
   "cursor-blog",
@@ -195,9 +199,39 @@ export async function runCatchUp(
 
   if (options.execute === true) {
     // Same per-run budget as the worker cycle — catch-up must not flood Discord.
+    // Budgets are in-process; seed from durable recent succeeded+uncertain so a
+    // catch-up run after worker activity (or a previous catch-up) cannot ignore
+    // emissions already consumed. Operational rule: stop the worker before
+    // `--execute` catch-up when both would publish concurrently.
     const editorialBurstGuard =
       options.editorialBurstGuard ??
       createEditorialBurstGuard(cfg.editorial.maxPublicationsPerCycle);
+    if (options.editorialBurstGuard === undefined) {
+      try {
+        const publicationRepository = createPublicationRepository(
+          prisma as never,
+        );
+        const since = new Date(Date.now() - CATCH_UP_BURST_SEED_WINDOW_MS);
+        const recent =
+          await publicationRepository.countSuccessfulEditorialEmissionsSince(
+            since,
+          );
+        seedEditorialBurstGuard(editorialBurstGuard, recent);
+        if (recent > 0) {
+          write(
+            JSON.stringify({
+              event: "catch_up.burst_seeded",
+              recentSuccessfulPublications: recent,
+              publicationsThisCycle: editorialBurstGuard.publicationsThisCycle,
+              maxPublicationsPerCycle:
+                editorialBurstGuard.maxPublicationsPerCycle,
+            }),
+          );
+        }
+      } catch {
+        // Test doubles may omit countSuccessfulEditorialEmissionsSince.
+      }
+    }
     const reanalyze =
       options.reanalyze ??
       (await buildDefaultReanalyze(cfg, prisma as never, editorialBurstGuard));
@@ -207,6 +241,7 @@ export async function runCatchUp(
         event: "catch_up.execute",
         folderCount: uniqueFolders.length,
         maxPublicationsPerCycle: editorialBurstGuard.maxPublicationsPerCycle,
+        publicationsThisCycle: editorialBurstGuard.publicationsThisCycle,
       }),
     );
     for (const folderId of uniqueFolders) {

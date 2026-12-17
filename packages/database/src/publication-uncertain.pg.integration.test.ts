@@ -249,4 +249,179 @@ describe("publication uncertain reconcile (postgres)", () => {
     expect(reconcile).not.toBeNull();
     expect(reconcile?.status).toBe("uncertain");
   });
+
+  it("markDiscordSendInFlight is atomic: only one concurrent holder wins send right", async ({
+    skip,
+  }) => {
+    if (!dbReady) {
+      skip();
+      return;
+    }
+    const folder = await prisma.newsFolder.create({
+      data: {
+        title: "In-flight race",
+        status: "open",
+        lastActivityAt: new Date(),
+      },
+    });
+    await prisma.folderPublication.create({
+      data: {
+        folderId: folder.id,
+        guildId: GUILD,
+        status: "pending",
+      },
+    });
+    const pub = await prisma.folderPublication.findUniqueOrThrow({
+      where: { folderId: folder.id },
+    });
+    const leaseMs = 60_000;
+    const now = new Date();
+    const attempt = await prisma.publicationAttempt.create({
+      data: {
+        folderPublicationId: pub.id,
+        folderId: folder.id,
+        kind: "publish",
+        attemptNumber: 1,
+        idempotencyKey: `publish:${folder.id}:race`,
+        status: "reserved",
+        executionHolderId: "holder-a",
+        executionLeaseExpiresAt: new Date(now.getTime() + leaseMs),
+      },
+    });
+
+    const [a1, a2, b] = await Promise.all([
+      repo.markDiscordSendInFlight({
+        attemptId: attempt.id,
+        holderId: "holder-a",
+        now,
+      }),
+      repo.markDiscordSendInFlight({
+        attemptId: attempt.id,
+        holderId: "holder-a",
+        now,
+      }),
+      repo.markDiscordSendInFlight({
+        attemptId: attempt.id,
+        holderId: "holder-b",
+        now,
+      }),
+    ]);
+
+    const winners = [a1, a2, b].filter((row) => row !== null);
+    expect(winners).toHaveLength(1);
+    expect(winners[0]?.status).toBe("uncertain");
+    expect(winners[0]?.executionHolderId).toBe("holder-a");
+    expect(b).toBeNull();
+
+    const stored = await prisma.publicationAttempt.findUniqueOrThrow({
+      where: { id: attempt.id },
+    });
+    expect(stored.status).toBe("uncertain");
+  });
+
+  it("markDiscordSendInFlight refuses expired lease even for the same holder", async ({
+    skip,
+  }) => {
+    if (!dbReady) {
+      skip();
+      return;
+    }
+    const folder = await prisma.newsFolder.create({
+      data: {
+        title: "Expired lease in-flight",
+        status: "open",
+        lastActivityAt: new Date(),
+      },
+    });
+    await prisma.folderPublication.create({
+      data: {
+        folderId: folder.id,
+        guildId: GUILD,
+        status: "pending",
+      },
+    });
+    const pub = await prisma.folderPublication.findUniqueOrThrow({
+      where: { folderId: folder.id },
+    });
+    const now = new Date();
+    const attempt = await prisma.publicationAttempt.create({
+      data: {
+        folderPublicationId: pub.id,
+        folderId: folder.id,
+        kind: "publish",
+        attemptNumber: 1,
+        idempotencyKey: `publish:${folder.id}:expired`,
+        status: "reserved",
+        executionHolderId: "holder-a",
+        executionLeaseExpiresAt: new Date(now.getTime() - 1_000),
+      },
+    });
+
+    const denied = await repo.markDiscordSendInFlight({
+      attemptId: attempt.id,
+      holderId: "holder-a",
+      now,
+    });
+    expect(denied).toBeNull();
+
+    const claimed = await repo.claimExecution({
+      attemptId: attempt.id,
+      holderId: "holder-b",
+      leaseMs: 60_000,
+      now,
+    });
+    expect(claimed).not.toBeNull();
+
+    const allowed = await repo.markDiscordSendInFlight({
+      attemptId: attempt.id,
+      holderId: "holder-b",
+      now: new Date(),
+    });
+    expect(allowed?.status).toBe("uncertain");
+    expect(allowed?.executionHolderId).toBe("holder-b");
+  });
+
+  it("countSuccessfulEditorialEmissionsSince includes uncertain attempts", async ({
+    skip,
+  }) => {
+    if (!dbReady) {
+      skip();
+      return;
+    }
+    const folder = await prisma.newsFolder.create({
+      data: {
+        title: "Burst seed uncertain",
+        status: "open",
+        lastActivityAt: new Date(),
+      },
+    });
+    await prisma.folderPublication.create({
+      data: {
+        folderId: folder.id,
+        guildId: GUILD,
+        status: "pending",
+      },
+    });
+    const pub = await prisma.folderPublication.findUniqueOrThrow({
+      where: { folderId: folder.id },
+    });
+    const attemptedAt = new Date();
+    await prisma.publicationAttempt.create({
+      data: {
+        folderPublicationId: pub.id,
+        folderId: folder.id,
+        kind: "publish",
+        attemptNumber: 1,
+        idempotencyKey: `publish:${folder.id}:seed`,
+        status: "uncertain",
+        attemptedAt,
+        retryable: true,
+      },
+    });
+
+    const count = await repo.countSuccessfulEditorialEmissionsSince(
+      new Date(attemptedAt.getTime() - 60_000),
+    );
+    expect(count).toBeGreaterThanOrEqual(1);
+  });
 });

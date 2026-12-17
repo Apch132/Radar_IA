@@ -1448,6 +1448,12 @@ export function createPipelineOrchestrator(
           if (result.reason === "freshness_rejected") {
             publication.blocked += 1;
             editorial.freshnessRejected += 1;
+          } else if (result.reason === "needs_reconcile") {
+            // Discord may have accepted — consume burst (publication orchestrator
+            // may also count when it owns the guard; worker composition does not
+            // inject the guard into the publication orchestrator).
+            recordSuccessfulPublication(burstGuard);
+            publication.failed += 1;
           } else if (
             result.reason === "burst_deferred" ||
             result.reason === "publication_disabled"

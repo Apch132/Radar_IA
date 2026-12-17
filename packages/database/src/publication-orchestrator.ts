@@ -489,6 +489,7 @@ export function createPublicationOrchestrator(
     const threadInFlight = await publicationRepository.markDiscordSendInFlight({
       attemptId: threadAttemptId,
       holderId: executionHolderId,
+      now: now(),
     });
     if (threadInFlight === null) {
       return {
@@ -836,6 +837,7 @@ export function createPublicationOrchestrator(
     const inFlight = await publicationRepository.markDiscordSendInFlight({
       attemptId: attempt.id,
       holderId: executionHolderId,
+      now: now(),
     });
     if (inFlight === null) {
       logger?.warn?.("publication.mark_in_flight_failed", {
@@ -1352,6 +1354,7 @@ export function createPublicationOrchestrator(
     const enrichInFlight = await publicationRepository.markDiscordSendInFlight({
       attemptId: attempt.id,
       holderId: executionHolderId,
+      now: now(),
     });
     if (enrichInFlight === null) {
       return failed({
@@ -1631,6 +1634,20 @@ export function createPublicationOrchestrator(
           dossierId: folderId,
           decisionMethod,
           retryable: result.retryable,
+          errorCode: result.errorCode,
+        });
+      } else if (
+        result.kind === "skipped" &&
+        result.reason === "needs_reconcile"
+      ) {
+        // Ambiguous Discord outcome (lost response / unavailable): may already
+        // have been accepted — consume burst so the cap cannot be bypassed.
+        noteEditorialPublicationSuccess(burstGuard);
+        logPublication("publication.skipped_duplicate", {
+          publicationId: result.publication?.id ?? null,
+          dossierId: folderId,
+          decisionMethod,
+          reason: result.reason,
           errorCode: result.errorCode,
         });
       } else if (result.kind === "failed") {

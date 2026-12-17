@@ -414,24 +414,44 @@ export function createPrismaDouble(
         if (where.status !== undefined && row.status !== where.status) {
           return { count: 0 };
         }
+        if (
+          typeof where.executionHolderId === "string" &&
+          row.executionHolderId !== where.executionHolderId
+        ) {
+          return { count: 0 };
+        }
         const or = where.OR as Array<Record<string, unknown>> | undefined;
         if (Array.isArray(or)) {
-          const now = new Date();
           const ok = or.some((clause) => {
             if (clause.executionHolderId === null) {
               return row.executionHolderId == null;
             }
+            if (clause.executionLeaseExpiresAt === null) {
+              return row.executionLeaseExpiresAt == null;
+            }
             if (
               clause.executionLeaseExpiresAt !== undefined &&
               typeof clause.executionLeaseExpiresAt === "object" &&
-              clause.executionLeaseExpiresAt !== null &&
-              "lte" in (clause.executionLeaseExpiresAt as object)
+              clause.executionLeaseExpiresAt !== null
             ) {
-              const lte = (clause.executionLeaseExpiresAt as { lte: Date }).lte;
-              return (
-                row.executionLeaseExpiresAt != null &&
-                (row.executionLeaseExpiresAt as Date).getTime() <= lte.getTime()
-              );
+              const bound = clause.executionLeaseExpiresAt as {
+                lte?: Date;
+                gt?: Date;
+              };
+              if (bound.lte !== undefined) {
+                return (
+                  row.executionLeaseExpiresAt != null &&
+                  (row.executionLeaseExpiresAt as Date).getTime() <=
+                    bound.lte.getTime()
+                );
+              }
+              if (bound.gt !== undefined) {
+                return (
+                  row.executionLeaseExpiresAt != null &&
+                  (row.executionLeaseExpiresAt as Date).getTime() >
+                    bound.gt.getTime()
+                );
+              }
             }
             if (typeof clause.executionHolderId === "string") {
               return row.executionHolderId === clause.executionHolderId;
@@ -441,7 +461,6 @@ export function createPrismaDouble(
           if (!ok) {
             return { count: 0 };
           }
-          void now;
         }
         Object.assign(row, data);
         return { count: 1 };
