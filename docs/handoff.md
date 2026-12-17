@@ -965,7 +965,7 @@ Voir **§9 Roadmap des versions** (tableau de pilotage officiel + critères de p
 - **Migrations** : DB isolée `radar_ia_mig_validation` — 7 migrations pré-PR + seed legacy → 3 migrations PR ; données conservées ; `PublicationDeferral` + enum `uncertain` + unicité active OK.
 - **Docs** : procédure 3 phases A/B/C + réconciliation manuelle uncertain sans snowflake dans `EDITORIAL_SAFETY_AND_REDEPLOY.md`.
 - **Tests locaux** : typecheck/build OK ; database 226 (dont 7 PG) ; worker 32 ; shared 58 ; config 23 ; analysis 139 ; collector 158 ; bot 38 ; api 4. **Aucun** test échoué/ignoré dans ces suites.
-- **SHA soumis à validation finale / autorisation de merge** : tip HEAD après ce commit (PR #2). **Pas de merge/deploy** sans GO explicite.
+- **SHA soumis à validation finale / autorisation de merge** : `49c2c74` (branche `cursor/editorial-freshness-guard-c54d`, PR #2). **Pas de merge/deploy** sans GO explicite.
 
 ## 2026-12-17 — fix(editorial): PR #2 4e passe (risques résiduels post-3e)
 
