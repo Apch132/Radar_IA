@@ -108,6 +108,9 @@ function emptyCycleResult(
     created: 0,
     updated: 0,
     unchanged: 0,
+    freshnessRejected: 0,
+    missingDate: 0,
+    duplicates: 0,
   };
   const matching = {
     create_dossier: 0,
@@ -125,6 +128,14 @@ function emptyCycleResult(
     skipped: 0,
     failed: 0,
     deferred: 0,
+    blocked: 0,
+  };
+  const editorial = {
+    freshnessOk: 0,
+    freshnessRejected: 0,
+    missingDate: 0,
+    burstBlocked: 0,
+    backlogRemainingEstimate: 0,
   };
   const startedAt = new Date();
   return {
@@ -133,6 +144,7 @@ function emptyCycleResult(
     trigger: "manual",
     startedAt,
     finishedAt: startedAt,
+    durationMs: 0,
     lockAcquired: false,
     lockStolen: false,
     rejectionCode: "invariant_violated",
@@ -142,6 +154,7 @@ function emptyCycleResult(
     matching,
     analysis,
     publication,
+    editorial,
     errors: [{ code: "invariant_violated", message }],
     summary: {
       version: 1,
@@ -152,6 +165,8 @@ function emptyCycleResult(
       matching,
       analysis,
       publication,
+      editorial,
+      durationMs: 0,
       errorCodes: ["invariant_violated"],
     },
   };

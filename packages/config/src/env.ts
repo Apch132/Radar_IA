@@ -60,7 +60,6 @@ export interface SourcesConfig {
 
 /**
  * Dedicated worker / pipeline scheduler settings (009.1D).
- * No editorial or 006–008 override knobs.
  */
 export interface WorkerConfig {
   readonly schedulerEnabled: boolean;
@@ -69,6 +68,17 @@ export interface WorkerConfig {
   readonly lockTtlMs: number;
   readonly heartbeatIntervalMs: number;
   readonly holderPrefix: string;
+}
+
+/**
+ * Deterministic editorial safety gates (LLM-independent).
+ * Freshness and burst caps cannot be overridden by analysis proposals.
+ */
+export interface EditorialSafetyConfig {
+  /** Max age of original publishedAt, in milliseconds. */
+  readonly freshnessMaxAgeMs: number;
+  readonly missingDatePolicy: "reject" | "allow";
+  readonly maxPublicationsPerCycle: number;
 }
 
 /**
@@ -82,6 +92,7 @@ export interface Config {
   readonly publication: PublicationConfig;
   readonly sources: SourcesConfig;
   readonly worker: WorkerConfig;
+  readonly editorial: EditorialSafetyConfig;
 }
 
 function deepFreeze<T>(value: T): T {
@@ -179,6 +190,12 @@ function toConfig(parsed: ParsedEnv): Config {
       lockTtlMs: parsed.PIPELINE_LOCK_TTL_MS,
       heartbeatIntervalMs: parsed.PIPELINE_HEARTBEAT_INTERVAL_MS,
       holderPrefix: parsed.WORKER_HOLDER_PREFIX,
+    },
+    editorial: {
+      freshnessMaxAgeMs:
+        parsed.EDITORIAL_FRESHNESS_MAX_AGE_HOURS * 60 * 60_000,
+      missingDatePolicy: parsed.EDITORIAL_MISSING_DATE_POLICY,
+      maxPublicationsPerCycle: parsed.EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE,
     },
   });
 }

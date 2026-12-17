@@ -3,6 +3,10 @@ import {
   type Config,
 } from "@radar-ia/config";
 import type { PipelineCycleResult } from "@radar-ia/database";
+import {
+  DEFAULT_WORKER_HEALTH_PATH,
+  writeRuntimeHealthHeartbeat,
+} from "@radar-ia/shared";
 
 import {
   createWorkerDiscordHandle,
@@ -56,6 +60,7 @@ function summarizeCycle(result: PipelineCycleResult): Record<string, unknown> {
   return {
     runId: result.runId,
     status: result.status,
+    durationMs: result.durationMs,
     lockAcquired: result.lockAcquired,
     lockStolen: result.lockStolen,
     rejectionCode: result.rejectionCode,
@@ -65,6 +70,7 @@ function summarizeCycle(result: PipelineCycleResult): Record<string, unknown> {
     matching: result.matching,
     analysis: result.analysis,
     publication: result.publication,
+    editorial: result.editorial,
     errorCodes: result.errors.map((error) => error.code),
     errors: result.errors.slice(0, 20).map((error) => ({
       code: error.code,
@@ -217,6 +223,7 @@ export async function startWorker(
 
     if (!result.lockAcquired && result.rejectionCode === "concurrent_lock") {
       logger.info("Pipeline cycle refused (concurrent lock)", summarizeCycle(result));
+      writeRuntimeHealthHeartbeat(DEFAULT_WORKER_HEALTH_PATH);
       return;
     }
 
@@ -228,6 +235,7 @@ export async function startWorker(
 
     const status = result.status ?? "none";
     logger.info(`Pipeline cycle finished (${status})`, summarizeCycle(result));
+    writeRuntimeHealthHeartbeat(DEFAULT_WORKER_HEALTH_PATH);
   }
 
   async function shutdown(signal?: NodeJS.Signals): Promise<void> {

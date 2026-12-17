@@ -19,6 +19,8 @@
     "start:worker": "npm run start -w @radar-ia/worker",
     "catch-up": "npm run build -w @radar-ia/worker && node --env-file=.env apps/worker/dist/catch-up.js --dry-run",
     "catch-up:execute": "npm run build -w @radar-ia/worker && node --env-file=.env apps/worker/dist/catch-up.js --execute",
+    "neutralize-backlog": "npm run build -w @radar-ia/worker && node --env-file=.env apps/worker/dist/neutralize-historical-backlog.js --dry-run",
+    "neutralize-backlog:execute": "npm run build -w @radar-ia/worker && node --env-file=.env apps/worker/dist/neutralize-historical-backlog.js --execute",
     "prisma:generate": "npm run prisma:generate -w @radar-ia/database",
     "prisma:validate": "npm run prisma:validate -w @radar-ia/database",
     "prisma:migrate:deploy": "npm run prisma:migrate:deploy -w @radar-ia/database"
@@ -26,5 +28,9 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "~5.9.3"
+  },
+  "overrides": {
+    "vite": "7.3.8",
+    "ws": "8.23.3"
   }
 }

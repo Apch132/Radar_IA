@@ -279,6 +279,7 @@ export {
 export type {
   PipelineAnalysisCounters,
   PipelineArticleCounters,
+  PipelineEditorialCounters,
   PipelineArticleNormalizer,
   PipelineClock,
   PipelineCollectResult,

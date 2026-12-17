@@ -93,6 +93,18 @@ export const DEFAULT_PIPELINE_HEARTBEAT_INTERVAL_MS = 30_000;
 export const DEFAULT_RAW_FEED_RETENTION_PER_SOURCE = 20;
 export const DEFAULT_RAW_FEED_RETENTION_DAYS = 30;
 
+/** Default editorial freshness window: 7 days (hours). */
+export const DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_HOURS = 168;
+
+/** Default Discord publish+enrich cap per pipeline cycle. */
+export const DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE = 5;
+
+/** Max freshness window: 90 days. */
+export const EDITORIAL_FRESHNESS_MAX_AGE_HOURS_MAX = 90 * 24;
+
+/** Max publications per cycle hard cap. */
+export const EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE_MAX = 100;
+
 /** Default holder id prefix (no secrets). */
 export const DEFAULT_WORKER_HOLDER_PREFIX = "worker";
 
@@ -237,6 +249,39 @@ export const envSchema = z.object({
   )
     .optional()
     .transform((value) => value ?? DEFAULT_RAW_FEED_RETENTION_DAYS),
+
+  /**
+   * Max age (hours) of an article's original publishedAt for analysis/Discord.
+   * Collection / insertion timestamps never prove novelty.
+   */
+  EDITORIAL_FRESHNESS_MAX_AGE_HOURS: boundedPositiveIntSchema(
+    EDITORIAL_FRESHNESS_MAX_AGE_HOURS_MAX,
+    "EDITORIAL_FRESHNESS_MAX_AGE_HOURS",
+  )
+    .optional()
+    .transform((value) => value ?? DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_HOURS),
+
+  /**
+   * Policy when publishedAt is missing: reject (default) or allow.
+   * Feed updatedAt alone never unlocks undated items.
+   */
+  EDITORIAL_MISSING_DATE_POLICY: z
+    .enum(["reject", "allow"])
+    .optional()
+    .transform((value) => value ?? "reject"),
+
+  /**
+   * Hard cap on Discord publish + enrich actions per pipeline cycle.
+   * Excess actions are deferred and logged as editorial_burst_suspended.
+   */
+  EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE: boundedPositiveIntSchema(
+    EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE_MAX,
+    "EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE",
+  )
+    .optional()
+    .transform(
+      (value) => value ?? DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE,
+    ),
 
   /** Stable prefix for the process holder id (no secrets). */
   WORKER_HOLDER_PREFIX: nonEmptyString

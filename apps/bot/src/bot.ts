@@ -4,6 +4,10 @@ import {
   type Config,
 } from "@radar-ia/config";
 import {
+  DEFAULT_BOT_HEALTH_PATH,
+  writeRuntimeHealthHeartbeat,
+} from "@radar-ia/shared";
+import {
   Events,
   type Client,
 } from "discord.js";
@@ -106,6 +110,14 @@ export async function startBot(options: StartBotOptions = {}): Promise<BotHandle
     });
 
     client.once(Events.ClientReady, () => {
+      writeRuntimeHealthHeartbeat(DEFAULT_BOT_HEALTH_PATH);
+      const heartbeat = setInterval(() => {
+        if (client.isReady()) {
+          writeRuntimeHealthHeartbeat(DEFAULT_BOT_HEALTH_PATH);
+        }
+      }, 60_000);
+      heartbeat.unref?.();
+
       void registerAdminSlashCommands({ config, client }).then(
         (result) => {
           if (result.registered) {

@@ -62,6 +62,12 @@ export type PipelineNormalizedErrorCode =
   | "lock_release_failed"
   | "source_backoff_persist_failed"
   | "raw_feed_purge_failed"
+  | "freshness_stale"
+  | "freshness_missing_date"
+  | "freshness_invalid_date"
+  | "freshness_future_date"
+  | "freshness_updated_only"
+  | "editorial_burst_suspended"
   | "unknown";
 
 /**
@@ -98,6 +104,12 @@ export interface PipelineArticleCounters {
   readonly created: number;
   readonly updated: number;
   readonly unchanged: number;
+  /** Articles rejected by the deterministic freshness gate. */
+  readonly freshnessRejected: number;
+  /** Articles with no usable publishedAt (subset of freshnessRejected). */
+  readonly missingDate: number;
+  /** Persist-level duplicates / unchanged identity hits this cycle. */
+  readonly duplicates: number;
 }
 
 export interface PipelineMatchingCounters {
@@ -123,6 +135,16 @@ export interface PipelinePublicationCounters {
   readonly skipped: number;
   readonly failed: number;
   readonly deferred: number;
+  /** Blocked by freshness re-check or burst guard before Discord. */
+  readonly blocked: number;
+}
+
+export interface PipelineEditorialCounters {
+  readonly freshnessOk: number;
+  readonly freshnessRejected: number;
+  readonly missingDate: number;
+  readonly burstBlocked: number;
+  readonly backlogRemainingEstimate: number;
 }
 
 export interface PipelineCycleResult {
@@ -131,6 +153,7 @@ export interface PipelineCycleResult {
   readonly trigger: PipelineRunTrigger;
   readonly startedAt: Date;
   readonly finishedAt: Date;
+  readonly durationMs: number;
   readonly lockAcquired: boolean;
   readonly lockStolen: boolean;
   readonly rejectionCode: PipelineCycleRejectionCode | null;
@@ -140,6 +163,7 @@ export interface PipelineCycleResult {
   readonly matching: PipelineMatchingCounters;
   readonly analysis: PipelineAnalysisCounters;
   readonly publication: PipelinePublicationCounters;
+  readonly editorial: PipelineEditorialCounters;
   readonly errors: readonly PipelineNormalizedError[];
   /** Deterministic summary persisted on PipelineRun when a run existed. */
   readonly summary: PipelineCycleSummary;
@@ -154,6 +178,8 @@ export interface PipelineCycleSummary {
   readonly matching: PipelineMatchingCounters;
   readonly analysis: PipelineAnalysisCounters;
   readonly publication: PipelinePublicationCounters;
+  readonly editorial: PipelineEditorialCounters;
+  readonly durationMs: number;
   readonly errorCodes: readonly PipelineNormalizedErrorCode[];
 }
 

@@ -1,7 +1,15 @@
 import type { NormalizedArticle } from "@prisma/client";
 import type { PrismaClient } from "@prisma/client";
 import {
+  createEditorialBurstGuard,
+  DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS,
+  DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE,
+  evaluateArticleFreshness,
+  evaluateBurstGuard,
   extractEventFingerprint,
+  recordSuccessfulPublication,
+  type EditorialBurstGuardState,
+  type FreshnessMissingDatePolicy,
   type MatchingArticleInput,
   type MatchingCandidateFolder,
   type MatchingSourceTier,
@@ -50,6 +58,7 @@ import {
   type PipelineCycleRejectionCode,
   type PipelineCycleResult,
   type PipelineCycleSummary,
+  type PipelineEditorialCounters,
   type PipelineIncrementalCollector,
   type PipelineLogger,
   type PipelineMatchingCounters,
@@ -95,6 +104,12 @@ export interface PipelineOrchestratorOptions {
   backoffScheduleMs?: readonly number[];
   rawFeedRetentionPerSource?: number;
   rawFeedRetentionDays?: number;
+  /** Max age of original publishedAt for analysis/Discord (ms). */
+  editorialFreshnessMaxAgeMs?: number;
+  /** reject (default) or allow when publishedAt is missing. */
+  editorialMissingDatePolicy?: FreshnessMissingDatePolicy;
+  /** Cap Discord publish+enrich actions per cycle. */
+  editorialMaxPublicationsPerCycle?: number;
   logger?: PipelineLogger;
   /** Optional heartbeat scheduler (defaults to setInterval). */
   setHeartbeatInterval?: (
@@ -124,6 +139,9 @@ function emptyArticleCounters(): PipelineArticleCounters {
     created: 0,
     updated: 0,
     unchanged: 0,
+    freshnessRejected: 0,
+    missingDate: 0,
+    duplicates: 0,
   };
 }
 
@@ -155,6 +173,17 @@ function emptyPublicationCounters(): PipelinePublicationCounters {
     skipped: 0,
     failed: 0,
     deferred: 0,
+    blocked: 0,
+  };
+}
+
+function emptyEditorialCounters(): PipelineEditorialCounters {
+  return {
+    freshnessOk: 0,
+    freshnessRejected: 0,
+    missingDate: 0,
+    burstBlocked: 0,
+    backlogRemainingEstimate: 0,
   };
 }
 
@@ -296,6 +325,7 @@ export async function loadMatchingCandidateFolders(
 
 function analysisToPublicationInput(
   analysis: import("./analysis-orchestration-types.js").AnalysisOrchestrationResult,
+  usefulDate?: Date,
 ): PublicationOrchestrationInput | null {
   if (analysis.folderId === null || analysis.publicationDecision === null) {
     return null;
@@ -339,6 +369,7 @@ function analysisToPublicationInput(
     newFacts,
     newSources: [],
     decisionMethod,
+    ...(usefulDate !== undefined ? { usefulDate } : {}),
   };
 }
 
@@ -397,6 +428,8 @@ function buildSummary(input: {
   matching: PipelineMatchingCounters;
   analysis: PipelineAnalysisCounters;
   publication: PipelinePublicationCounters;
+  editorial: PipelineEditorialCounters;
+  durationMs: number;
   errors: readonly PipelineNormalizedError[];
 }): PipelineCycleSummary {
   return {
@@ -408,6 +441,8 @@ function buildSummary(input: {
     matching: input.matching,
     analysis: input.analysis,
     publication: input.publication,
+    editorial: input.editorial,
+    durationMs: input.durationMs,
     errorCodes: input.errors.map((e) => e.code),
   };
 }
@@ -472,6 +507,12 @@ export function createPipelineOrchestrator(
   const heartbeatIntervalMs =
     options.heartbeatIntervalMs ?? DEFAULT_PIPELINE_HEARTBEAT_INTERVAL_MS;
   const backoffSchedule = options.backoffScheduleMs ?? SOURCE_BACKOFF_DELAYS_MS;
+  const freshnessMaxAgeMs =
+    options.editorialFreshnessMaxAgeMs ?? DEFAULT_EDITORIAL_FRESHNESS_MAX_AGE_MS;
+  const missingDatePolicy = options.editorialMissingDatePolicy ?? "reject";
+  const maxPublicationsPerCycle =
+    options.editorialMaxPublicationsPerCycle ??
+    DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE;
   const loadRegistry = resolveRegistryLoader(options.loadSourceRegistry);
   const logger = options.logger;
 
@@ -501,6 +542,10 @@ export function createPipelineOrchestrator(
     const matching = { ...emptyMatchingCounters() };
     const analysis = { ...emptyAnalysisCounters() };
     const publication = { ...emptyPublicationCounters() };
+    const editorial = { ...emptyEditorialCounters() };
+    const burstGuard: EditorialBurstGuardState = createEditorialBurstGuard(
+      maxPublicationsPerCycle,
+    );
     const errors: PipelineNormalizedError[] = [];
 
     let degraded = false;
@@ -557,6 +602,7 @@ export function createPipelineOrchestrator(
           matching,
           analysis,
           publication,
+          editorial,
           errors,
           trigger: input.trigger,
         });
@@ -578,6 +624,7 @@ export function createPipelineOrchestrator(
           matching,
           analysis,
           publication,
+          editorial,
           errors: [
             {
               code: "concurrent_lock",
@@ -796,6 +843,68 @@ export function createPipelineOrchestrator(
           continue;
         }
 
+        const freshness = evaluateArticleFreshness({
+          publishedAt: article.publishedAt,
+          feedUpdatedAt: article.updatedAt,
+          now: clock.now(),
+          maxAgeMs: freshnessMaxAgeMs,
+          missingDatePolicy,
+        });
+
+        if (!freshness.ok) {
+          articles.freshnessRejected += 1;
+          editorial.freshnessRejected += 1;
+          if (
+            freshness.code === "freshness_missing_date" ||
+            freshness.code === "freshness_invalid_date"
+          ) {
+            articles.missingDate += 1;
+            editorial.missingDate += 1;
+          }
+          matching.ambiguous_no_action += 1;
+          try {
+            await folderRepository.recordDecision({
+              issue: "ambiguous_no_action",
+              articleId: article.id,
+              folderId: null,
+              confidence: "none",
+              motiveCodes: [freshness.code],
+              favorableSignals: [],
+              unfavorableSignals: [freshness.code],
+              proposalOrigin: "rule",
+              reevaluable: false,
+              decidedAt: clock.now(),
+            });
+          } catch (persistError) {
+            markDegraded(
+              freshness.code as PipelineNormalizedErrorCode,
+              persistError instanceof Error
+                ? persistError.message
+                : "persist freshness rejection failed",
+              { articleId: article.id, sourceId: article.sourceId },
+            );
+          }
+          logger?.info?.("editorial.freshness_rejected", {
+            event: "editorial.freshness_rejected",
+            decisionCode: freshness.code,
+            articleId: article.id,
+            sourceId: article.sourceId,
+            publishedAt: article.publishedAt?.toISOString() ?? null,
+            feedUpdatedAt: article.updatedAt?.toISOString() ?? null,
+            ageMs: freshness.ageMs,
+            maxAgeMs: freshness.maxAgeMs,
+          });
+          pushError(errors, {
+            code: freshness.code as PipelineNormalizedErrorCode,
+            message: `article rejected by freshness gate (${freshness.code})`,
+            articleId: article.id,
+            sourceId: article.sourceId,
+          });
+          continue;
+        }
+
+        editorial.freshnessOk += 1;
+
         try {
           const matchResult = await matchingOrchestrator.process({
             articleId: article.id,
@@ -892,7 +1001,7 @@ export function createPipelineOrchestrator(
             });
           }
 
-          await maybePublish(analysisResult);
+          await maybePublish(analysisResult, article);
         } catch (error) {
           matching.failed += 1;
           degraded = true;
@@ -904,6 +1013,31 @@ export function createPipelineOrchestrator(
           });
         }
       }
+
+      editorial.backlogRemainingEstimate = Math.max(
+        0,
+        eligibleArticles.length -
+          editorial.freshnessOk -
+          editorial.freshnessRejected,
+      );
+
+      logger?.info?.("pipeline.cycle_editorial_summary", {
+        event: "pipeline.cycle_editorial_summary",
+        articlesCreated: articles.created,
+        articlesUpdated: articles.updated,
+        articlesUnchanged: articles.unchanged,
+        articlesDuplicates: articles.duplicates,
+        freshnessOk: editorial.freshnessOk,
+        freshnessRejected: editorial.freshnessRejected,
+        missingDate: editorial.missingDate,
+        analysesTriggered: analysis.analyzed,
+        publications: publication.published,
+        enrichments: publication.enriched,
+        publicationsBlocked: publication.blocked,
+        burstBlocked: editorial.burstBlocked,
+        backlogRemainingEstimate: editorial.backlogRemainingEstimate,
+        durationMsSoFar: clock.now().getTime() - startedAt.getTime(),
+      });
 
       if (lockLost) {
         return await releaseAndFinalize({
@@ -999,6 +1133,7 @@ export function createPipelineOrchestrator(
         matching,
         analysis,
         publication,
+        editorial,
         errors,
         trigger: input.trigger,
       });
@@ -1085,6 +1220,7 @@ export function createPipelineOrchestrator(
             eligible.push(persisted.article);
           } else {
             articles.unchanged += 1;
+            articles.duplicates += 1;
           }
         } catch (error) {
           markDegraded(
@@ -1100,9 +1236,63 @@ export function createPipelineOrchestrator(
 
     async function maybePublish(
       analysisResult: import("./analysis-orchestration-types.js").AnalysisOrchestrationResult,
+      article: NormalizedArticle,
     ): Promise<void> {
-      const pubInput = analysisToPublicationInput(analysisResult);
+      const usefulDate = article.publishedAt ?? undefined;
+      const pubInput = analysisToPublicationInput(analysisResult, usefulDate);
       if (pubInput === null) {
+        return;
+      }
+
+      // Final deterministic freshness re-check immediately before Discord I/O.
+      const freshness = evaluateArticleFreshness({
+        publishedAt: article.publishedAt,
+        feedUpdatedAt: article.updatedAt,
+        now: clock.now(),
+        maxAgeMs: freshnessMaxAgeMs,
+        missingDatePolicy,
+      });
+      if (!freshness.ok) {
+        publication.blocked += 1;
+        editorial.freshnessRejected += 1;
+        logger?.info?.("editorial.publication_blocked", {
+          event: "editorial.publication_blocked",
+          decisionCode: freshness.code,
+          folderId: pubInput.folderId,
+          articleId: article.id,
+          sourceId: article.sourceId,
+          stage: "pre_publication",
+        });
+        pushError(errors, {
+          code: freshness.code as PipelineNormalizedErrorCode,
+          message: `publication blocked by freshness gate (${freshness.code})`,
+          folderId: pubInput.folderId,
+          articleId: article.id,
+          sourceId: article.sourceId,
+        });
+        return;
+      }
+
+      const burst = evaluateBurstGuard(burstGuard);
+      if (!burst.ok) {
+        publication.blocked += 1;
+        publication.deferred += 1;
+        editorial.burstBlocked += 1;
+        logger?.warn("editorial.burst_suspended", {
+          event: "editorial.burst_suspended",
+          decisionCode: burst.code,
+          folderId: pubInput.folderId,
+          articleId: article.id,
+          publicationsThisCycle: burst.publicationsThisCycle,
+          maxPublicationsPerCycle: burst.maxPublicationsPerCycle,
+        });
+        pushError(errors, {
+          code: "editorial_burst_suspended",
+          message:
+            "publication deferred — editorial burst guard suspended Discord I/O",
+          folderId: pubInput.folderId,
+          articleId: article.id,
+        });
         return;
       }
 
@@ -1124,6 +1314,9 @@ export function createPipelineOrchestrator(
 
       try {
         const result = await publicationOrchestrator.process(pubInput);
+        if (result.kind === "succeeded" || result.kind === "enriched") {
+          recordSuccessfulPublication(burstGuard);
+        }
         applyPublicationResult(result, false);
       } catch (error) {
         publication.failed += 1;
@@ -1257,6 +1450,7 @@ export function createPipelineOrchestrator(
       errorMessage: string | null;
     }): Promise<PipelineCycleResult> {
       const finishedAt = clock.now();
+      const durationMs = finishedAt.getTime() - startedAt.getTime();
       const summary = buildSummary({
         degraded,
         rejectionCode,
@@ -1265,6 +1459,8 @@ export function createPipelineOrchestrator(
         matching,
         analysis,
         publication,
+        editorial,
+        durationMs,
         errors,
       });
 
@@ -1303,6 +1499,7 @@ export function createPipelineOrchestrator(
         matching,
         analysis,
         publication,
+        editorial,
         errors,
         trigger: input.trigger,
       });
@@ -1324,9 +1521,11 @@ export function createPipelineOrchestrator(
     matching: PipelineMatchingCounters;
     analysis: PipelineAnalysisCounters;
     publication: PipelinePublicationCounters;
+    editorial: PipelineEditorialCounters;
     errors: readonly PipelineNormalizedError[];
     trigger: import("./administration-types.js").PipelineRunTrigger;
   }): PipelineCycleResult {
+    const durationMs = args.finishedAt.getTime() - args.startedAt.getTime();
     const summary = buildSummary({
       degraded: args.degraded,
       rejectionCode: args.rejectionCode,
@@ -1335,6 +1534,8 @@ export function createPipelineOrchestrator(
       matching: args.matching,
       analysis: args.analysis,
       publication: args.publication,
+      editorial: args.editorial,
+      durationMs,
       errors: args.errors,
     });
 
@@ -1344,6 +1545,7 @@ export function createPipelineOrchestrator(
       trigger: args.trigger,
       startedAt: args.startedAt,
       finishedAt: args.finishedAt,
+      durationMs,
       lockAcquired: args.lockAcquired,
       lockStolen: args.lockStolen,
       rejectionCode: args.rejectionCode,
@@ -1353,6 +1555,7 @@ export function createPipelineOrchestrator(
       matching: args.matching,
       analysis: args.analysis,
       publication: args.publication,
+      editorial: args.editorial,
       errors: args.errors,
       summary,
     };

@@ -28,7 +28,8 @@
     "@radar-ia/collector": "*",
     "@radar-ia/config": "*",
     "@radar-ia/database": "*",
-    "discord.js": "^14.27.0"
+    "@radar-ia/shared": "*",
+    "discord.js": "^14.28.1"
   },
   "devDependencies": {
     "tsx": "^4.20.3",

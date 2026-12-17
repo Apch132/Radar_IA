@@ -10,6 +10,7 @@ import {
   createPublicationOrchestrator,
   createPublicationRepository,
 } from "@radar-ia/database";
+import { evaluateArticleFreshness } from "@radar-ia/shared";
 import { Client, GatewayIntentBits } from "discord.js";
 
 export const CATCH_UP_SOURCE_IDS = [
@@ -87,6 +88,9 @@ function date(value: Date | string | undefined): Date | undefined {
  * Bounded catch-up for priority official sources.
  * Default mode is dry-run. Execute re-runs analysis (+ publish path) for folders
  * without a main Discord message in the configured window.
+ *
+ * Freshness is always enforced (LLM cannot bypass). Articles outside
+ * EDITORIAL_FRESHNESS_MAX_AGE_HOURS are excluded. Prefer passing --since.
  */
 export async function runCatchUp(
   options: RunCatchUpOptions = {},
@@ -102,6 +106,10 @@ export async function runCatchUp(
   const until = date(options.until);
   const dryRun = options.dryRun ?? options.execute !== true;
   const write = options.write ?? console.log;
+  const now = new Date();
+  const freshnessFloor = new Date(
+    now.getTime() - cfg.editorial.freshnessMaxAgeMs,
+  );
 
   const folders = await prisma.newsFolder.findMany({
     where: {
@@ -132,6 +140,20 @@ export async function runCatchUp(
         continue;
       }
       if (until && article.publishedAt && article.publishedAt > until) {
+        continue;
+      }
+      // Always enforce editorial freshness — never publish historical backlog.
+      const freshness = evaluateArticleFreshness({
+        publishedAt: article.publishedAt,
+        now,
+        maxAgeMs: cfg.editorial.freshnessMaxAgeMs,
+        missingDatePolicy: cfg.editorial.missingDatePolicy,
+      });
+      if (!freshness.ok) {
+        continue;
+      }
+      // When --since is omitted, still bound by the freshness floor.
+      if (!since && article.publishedAt && article.publishedAt < freshnessFloor) {
         continue;
       }
       candidates.push({

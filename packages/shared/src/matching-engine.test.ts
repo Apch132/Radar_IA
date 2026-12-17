@@ -356,6 +356,36 @@ describe("createMatchingEngine", () => {
     expect(first).toEqual(second);
   });
 
+  it("does not enrich a dossier from a historical article sharing only org+nature", () => {
+    const recent = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "OpenAI launches GPT-5",
+      url: "https://openai.com/index/gpt-5",
+      publishedAt: "2026-12-10T10:00:00.000Z",
+      summary: "OpenAI launches GPT-5.",
+    });
+    const existing = folderFromArticle("fld_gpt5", recent);
+
+    const historical = article({
+      sourceId: "openai-news",
+      sourceTier: "S",
+      title: "OpenAI launches ChatGPT Enterprise",
+      url: "https://openai.com/blog/chatgpt-enterprise",
+      publishedAt: "2023-08-28T10:00:00.000Z",
+      summary: "OpenAI launches ChatGPT Enterprise for businesses.",
+    });
+
+    const result = engine.evaluate(historical, [existing]);
+
+    // Org + launch nature alone (no shared version, no temporal proximity)
+    // must not attach/enrich distinct events.
+    expect(result.issue).not.toBe("attach_enrich");
+    expect(["create_dossier", "ambiguous_no_action", "duplicate_editorial"]).toContain(
+      result.issue,
+    );
+  });
+
   it("treats incompatible announcement natures as a blocking conflict", () => {
     const hiringish: MatchingCandidateFolder = {
       id: "fld_hire",

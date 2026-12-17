@@ -1338,4 +1338,258 @@ describe("pipeline helpers", () => {
     expect(candidates[0]!.id).toBe("fld_open");
     expect(candidates[0]!.fingerprint.canonicalUrls.length).toBeGreaterThan(0);
   });
+
+  it("rejects historical articles before matching/analysis/publication", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "hist-1",
+            title: "Introducing GPT-4.5",
+            url: "https://openai.com/index/introducing-gpt-4-5",
+            publishedAt: "2025-02-27T00:00:00.000Z",
+            summary: "OpenAI launches GPT-4.5.",
+            content: "Historical announcement.",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    const result = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.articles.created).toBe(1);
+    expect(result.articles.freshnessRejected).toBe(1);
+    expect(result.editorial.freshnessRejected).toBe(1);
+    expect(result.matching.create_dossier).toBe(0);
+    expect(result.analysis.analyzed).toBe(0);
+    expect(result.publication.published).toBe(0);
+    expect(h.matchingProcess).not.toHaveBeenCalled();
+    expect(h.analysisProcess).not.toHaveBeenCalled();
+    expect(h.publicationProcess).not.toHaveBeenCalled();
+    expect(h.folderRepository.recordDecision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        issue: "ambiguous_no_action",
+        motiveCodes: ["freshness_stale"],
+        reevaluable: false,
+      }),
+    );
+    expect(result.errors.some((e) => e.code === "freshness_stale")).toBe(true);
+  });
+
+  it("rejects recently-updated historical articles (updated_only)", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "hist-upd",
+            title: "OpenAI funding round",
+            url: "https://openai.com/index/old-funding",
+            publishedAt: "2024-01-15T00:00:00.000Z",
+            updatedAt: "2026-07-16T11:00:00.000Z",
+            summary: "Old funding news touched recently.",
+            content: "Body",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    const result = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.articles.freshnessRejected).toBe(1);
+    expect(h.folderRepository.recordDecision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        motiveCodes: ["freshness_updated_only"],
+      }),
+    );
+    expect(h.publicationProcess).not.toHaveBeenCalled();
+  });
+
+  it("rejects articles without a reliable publishedAt", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "no-date",
+            title: "Undated OpenAI note",
+            url: "https://openai.com/index/undated",
+            summary: "No date",
+            content: "Body",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    const result = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.articles.missingDate).toBe(1);
+    expect(result.editorial.missingDate).toBe(1);
+    expect(h.publicationProcess).not.toHaveBeenCalled();
+  });
+
+  it("still publishes a recent article about an older model name", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "recent-old-model",
+            title: "GPT-4o retired from Operator",
+            url: "https://openai.com/index/operator-gpt4o",
+            publishedAt: "2026-07-15T10:00:00.000Z",
+            summary: "Recent news about an older model.",
+            content: "OpenAI updates Operator.",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    const result = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.editorial.freshnessOk).toBe(1);
+    expect(result.matching.create_dossier).toBe(1);
+    expect(result.publication.published).toBe(1);
+    expect(h.publicationProcess.mock.calls[0]![0]).toMatchObject({
+      usefulDate: new Date("2026-07-15T10:00:00.000Z"),
+    });
+  });
+
+  it("blocks abnormal publication bursts and preserves state", async () => {
+    const secondArticle = {
+      sourceId: SOURCE_A.id,
+      sourceTier: SOURCE_A.tier,
+      externalId: "ext-2",
+      title: "Second announcement",
+      url: "https://example.com/second",
+      publishedAt: "2026-07-16T11:00:00.000Z",
+      summary: "Second",
+      content: "Second body",
+      categories: ["ai"],
+      feedFormat: "rss",
+    };
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "ext-1",
+            title: "OpenAI releases GPT-5",
+            url: "https://example.com/gpt-5",
+            publishedAt: "2026-07-16T10:00:00.000Z",
+            summary: "GPT-5 is out",
+            content: "OpenAI launches GPT-5 model.",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+          secondArticle,
+        ],
+        rejected: [],
+      })),
+    });
+
+    // Cap at 1 successful Discord publication per cycle.
+    const orchestrator = createPipelineOrchestrator(h.prisma as never, {
+      loadSourceRegistry: async () => ({ sources: [SOURCE_A] }),
+      collector: { collect: h.collect },
+      normalizeFeedArticles: h.normalizeFeedArticles,
+      lockRepository: h.lockRepository,
+      rawFeedRepository: h.rawFeedRepository,
+      articleRepository: h.articleRepository,
+      folderRepository: h.folderRepository,
+      publicationRepository: h.publicationRepository,
+      matchingOrchestrator: { process: h.matchingProcess },
+      analysisOrchestrator: { process: h.analysisProcess },
+      publicationOrchestrator: {
+        process: h.publicationProcess,
+        resume: h.publicationResume,
+      },
+      isDiscordAvailable: () => true,
+      clock: { now: () => new Date("2026-07-16T12:00:00.000Z") },
+      editorialMaxPublicationsPerCycle: 1,
+      heartbeatIntervalMs: 60_000,
+      lockTtlMs: 5 * 60_000,
+    });
+
+    const result = await orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+
+    expect(result.publication.published).toBe(1);
+    expect(result.publication.blocked).toBe(1);
+    expect(result.editorial.burstBlocked).toBe(1);
+    expect(result.errors.some((e) => e.code === "editorial_burst_suspended")).toBe(
+      true,
+    );
+    expect(h.publicationProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists freshness rejection so restart does not re-analyze", async () => {
+    const h = createHarness({
+      normalize: vi.fn(() => ({
+        articles: [
+          {
+            sourceId: SOURCE_A.id,
+            sourceTier: SOURCE_A.tier,
+            externalId: "hist-restart",
+            title: "Old OpenAI post",
+            url: "https://openai.com/old",
+            publishedAt: "2025-01-01T00:00:00.000Z",
+            summary: "Old",
+            content: "Old",
+            categories: ["ai"],
+            feedFormat: "rss",
+          },
+        ],
+        rejected: [],
+      })),
+    });
+
+    await h.orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(h.folderRepository.recordDecision).toHaveBeenCalledOnce();
+
+    h.folderRepository.hasMatchingDecisionForArticle = vi.fn(async () => true);
+    const second = await h.orchestrator.runCycle({
+      holderId: "w",
+      trigger: "manual",
+    });
+    // Second cycle: article is unchanged → not re-queued; decision persists.
+    expect(second.articles.unchanged).toBe(1);
+    expect(second.matching.create_dossier).toBe(0);
+    expect(second.analysis.analyzed).toBe(0);
+    expect(h.matchingProcess).not.toHaveBeenCalled();
+    expect(h.analysisProcess).not.toHaveBeenCalled();
+    expect(h.publicationProcess).not.toHaveBeenCalled();
+  });
 });

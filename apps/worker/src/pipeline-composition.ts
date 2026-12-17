@@ -140,6 +140,9 @@ export function buildPipelineRuntime(
     heartbeatIntervalMs: config.worker.heartbeatIntervalMs,
     rawFeedRetentionPerSource: config.sources.rawFeedRetentionPerSource,
     rawFeedRetentionDays: config.sources.rawFeedRetentionDays,
+    editorialFreshnessMaxAgeMs: config.editorial.freshnessMaxAgeMs,
+    editorialMissingDatePolicy: config.editorial.missingDatePolicy,
+    editorialMaxPublicationsPerCycle: config.editorial.maxPublicationsPerCycle,
     logger: {
       warn: (message, detail) => logger.warn(message, detail),
       info: (message, detail) => logger.info(message, detail),
