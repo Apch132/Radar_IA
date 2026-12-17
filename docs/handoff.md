@@ -10,11 +10,11 @@ Mémoire officielle et tableau de bord de pilotage.
 | ------------------------------ | ------------------------------------------------ |
 | **Projet**                     | Radar IA                                         |
 | **Version**                    | 1.0                                              |
-| **Statut**                     | PR #2 — NO-GO revue indépendante ; correctifs P0/P1 en cours |
-| **Module en cours**            | Editorial safety (fraîcheur, gate Discord, deferrals) |
+| **Statut**                     | PR #2 — 3e passe corrective post NO-GO (b3df82a) |
+| **Module en cours**            | Editorial safety (burst reset, uncertain, kill switch) |
 | **Prochaine étape officielle** | Nouvelle revue indépendante avant déploiement    |
 | **Avancement global**          | 100 % roadmap 001–009 ; module 010 clôturé       |
-| **Dernière sync documentaire** | 2026-12-17 — PR #2 correctifs post-revue NO-GO   |
+| **Dernière sync documentaire** | 2026-12-17 — PR #2 3e passe P0/P1                |
 
 
 ```
@@ -956,6 +956,18 @@ Voir **§9 Roadmap des versions** (tableau de pilotage officiel + critères de p
 
 
 
+## 2026-12-17 — fix(editorial): PR #2 3e passe (NO-GO sur `b3df82a`)
+
+- **Contexte** : 2e revue indépendante tip `b3df82a` → **NO-GO**. Anomalies : burst saturé à vie du process ; fraîcheur enrich sur primary ; reclaim lease same-holder → re-send ; deferrals expirés jamais transitionnés ; pas de vrai mode sans publication.
+- **P0 burst** : `resetEditorialBurstGuard` en tête de chaque `runCycle` ; seed DB anti-rafale restart ; une seule source de comptage pipeline ; test 12 articles / 4 cycles même instance (5+5+2+0).
+- **P0 enrich fraîcheur** : gate sur `triggerArticleId` (appartenance dossier persistée) ; enrich sans trigger → refus ; old dossier + new article OK ; recent dossier + old article KO.
+- **P0 réconciliation** : statut `uncertain` ; `markDiscordSendObserved` dès acceptation Discord ; `claimExecution` refuse uncertain + refuse same-holder live lease ; `claimUncertainReconcile` ; tests PG réels.
+- **P1 deferrals** : `expireOverdue` avant list/count ; nextAttemptAt reporté hors cycle courant ; upsert ne remplace pas un article plus récent.
+- **P1 kill switch** : `EDITORIAL_PUBLICATION_ENABLED` (défaut true) ; defer (pas rejet définitif) ; bloque aussi resume technique en redeploy.
+- **Docs** : procédure 13 étapes corrigée (source .env, BACKUP_DIR unique, gzip -t, npm/prisma via `node:26.15.1`, `--force-recreate`, kill switch).
+- **Tests** : database 216 (dont 2 PG) ; shared 58 ; typecheck/build OK. Migrations appliquées sur PG 16 local.
+- **SHA** : à renseigner au tip après push (branche `cursor/editorial-freshness-guard-c54d`).
+
 ## 2026-12-17 — fix(editorial): PR #2 correctifs post-revue indépendante (NO-GO)
 
 - **Contexte** : revue indépendante du commit `80c078c` (PR #2) → **NO-GO avant déploiement**. Contournements résiduels : reprise Discord, Atom `updated` comme `published`, articles stranded par anti-rafale, fenêtre crash après envoi Discord.
@@ -968,7 +980,6 @@ Voir **§9 Roadmap des versions** (tableau de pilotage officiel + critères de p
 - **P1 deps / Docker** : Node 26.15.1 images ; override Vite ; procédure redeploy `docs/Setup/EDITORIAL_SAFETY_AND_REDEPLOY.md` (dry-run neutralize, pas de purge).
 - **Interdits respectés** : pas de merge, pas de déploiement, pas de CI GitHub volontaire, pas de touch prod DB/Discord.
 - **SilverBullet** : handoff officiel = ce fichier (`docs/handoff.md`) ; pas d’instance SilverBullet dans le dépôt Cloud Agent — sync ici.
-- **SHA soumis à nouvelle revue indépendante** : `9e22fa0` (code correctifs `50f7bfe` ; branche `cursor/editorial-freshness-guard-c54d`, PR #2).
 
 ## 2026-09-09 — docs: README public + purge Validation
 

@@ -108,6 +108,7 @@ export function buildAdminOpsRuntime(
       executionHolderId: `bot-pub:${process.pid}`,
       editorialFreshnessMaxAgeMs: config.editorial.freshnessMaxAgeMs,
       editorialMissingDatePolicy: config.editorial.missingDatePolicy,
+      editorialPublicationEnabled: config.editorial.publicationEnabled,
       enforceEditorialGate: true,
     });
   }
@@ -151,6 +152,7 @@ export function buildAdminOpsRuntime(
     editorialFreshnessMaxAgeMs: config.editorial.freshnessMaxAgeMs,
     editorialMissingDatePolicy: config.editorial.missingDatePolicy,
     editorialMaxPublicationsPerCycle: config.editorial.maxPublicationsPerCycle,
+    editorialPublicationEnabled: config.editorial.publicationEnabled,
     logger: {
       warn: (message, detail) => {
         console.warn(`[admin-pipeline] ${message}`, detail ?? "");

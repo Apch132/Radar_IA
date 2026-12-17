@@ -141,6 +141,24 @@ function createLockPrismaDouble() {
         },
       ),
     },
+    analysisAttempt: {
+      findUnique: vi.fn(async ({ where }: { where: { id: string } }) => ({
+        id: where.id,
+        folderId: "fld_1",
+        publicationDecision: "publish",
+        aggregateFingerprint: "fp",
+        proposal: {
+          summary: "Deferred item",
+          classification: { primaryCategory: "model_release" },
+          editorialProposal: {
+            publishWorthiness: "medium",
+            suggestedChannelRole: "veille_pertinente",
+          },
+        },
+        proposalOrigin: "deterministic_fallback",
+        backendScoring: { composite: 75 },
+      })),
+    },
     __runs: runs,
     __getLock: () => ({ ...lock }),
   };
@@ -328,6 +346,12 @@ function createPublicationRepoDouble(
     findActiveAttemptByIdempotencyKey: vi.fn(async () => null),
     listRetryableAttempts: vi.fn(async () => []),
     listPublicationsNeedingResume: vi.fn(async () => needing),
+    claimExecution: vi.fn(async () => null),
+    markDiscordSendObserved: vi.fn(async () => null),
+    listUncertainAttempts: vi.fn(async () => []),
+    claimUncertainReconcile: vi.fn(async () => null),
+    countSuccessfulEditorialEmissionsSince: vi.fn(async () => 0),
+    clearExecutionLease: vi.fn(async () => null),
   } as unknown as PublicationRepository;
 }
 
@@ -565,6 +589,7 @@ function createHarness(options: {
       folderId: input.folderId,
       status: "pending",
     })),
+    expireOverdue: vi.fn(async () => 0),
     listDuePending: vi.fn(async () => []),
     markReleased: vi.fn(async (id: string) => ({ id, status: "released" })),
     markExpired: vi.fn(async (id: string) => ({ id, status: "expired" })),
@@ -1539,6 +1564,7 @@ describe("pipeline helpers", () => {
         folderId: input.folderId,
         status: "pending",
       })),
+      expireOverdue: vi.fn(async () => 0),
       listDuePending: vi.fn(async () => []),
       markReleased: vi.fn(async (id: string) => ({ id })),
       markExpired: vi.fn(async (id: string) => ({ id })),
@@ -1590,6 +1616,7 @@ describe("pipeline helpers", () => {
         folderId: input.folderId,
         status: "pending",
       })),
+      expireOverdue: vi.fn(async () => 0),
       listDuePending: vi.fn(async () => []),
       markReleased: vi.fn(async (id: string) => ({ id })),
       markExpired: vi.fn(async (id: string) => ({ id })),
@@ -1693,6 +1720,7 @@ describe("pipeline helpers", () => {
         folderId: input.folderId,
         status: "pending",
       })),
+      expireOverdue: vi.fn(async () => 0),
       listDuePending: vi.fn(async () => [dueDeferral]),
       markReleased: vi.fn(async (id: string) => ({ id, status: "released" })),
       markExpired: vi.fn(async (id: string) => ({ id, status: "expired" })),
@@ -1769,6 +1797,148 @@ describe("pipeline helpers", () => {
     expect(result.publication.published).toBeGreaterThanOrEqual(1);
   });
 
+  it("resets the burst budget across successive cycles on the same orchestrator", async () => {
+    const allArticles = Array.from({ length: 12 }, (_, i) => ({
+      sourceId: SOURCE_A.id,
+      sourceTier: SOURCE_A.tier,
+      externalId: `ext-${i}`,
+      title: `Fresh AI news ${i}`,
+      url: `https://example.com/n-${i}`,
+      publishedAt: "2026-07-16T10:00:00.000Z",
+      summary: `Summary ${i}`,
+      content: `Content ${i}`,
+      categories: ["ai"],
+      feedFormat: "rss" as const,
+    }));
+
+    let ingestOnce = true;
+    const deferrals: Array<Record<string, unknown>> = [];
+    const deferralRepo = {
+      upsertPending: vi.fn(async (input: Record<string, unknown>) => {
+        const row = {
+          id: `def_${deferrals.length}`,
+          status: "pending",
+          attempts: 0,
+          createdAt: new Date("2026-07-16T12:00:00.000Z"),
+          updatedAt: new Date("2026-07-16T12:00:00.000Z"),
+          expiresAt: new Date("2026-07-23T12:00:00.000Z"),
+          ...input,
+        };
+        deferrals.push(row);
+        return row;
+      }),
+      expireOverdue: vi.fn(async () => 0),
+      listDuePending: vi.fn(async (now: Date, take = 50) =>
+        deferrals
+          .filter(
+            (d) =>
+              d.status === "pending" &&
+              (d.nextAttemptAt as Date).getTime() <= now.getTime() &&
+              (d.expiresAt as Date).getTime() > now.getTime(),
+          )
+          .slice(0, take),
+      ),
+      markReleased: vi.fn(async (id: string) => {
+        const row = deferrals.find((d) => d.id === id);
+        if (row) row.status = "released";
+        return { id, status: "released" };
+      }),
+      markExpired: vi.fn(async (id: string) => {
+        const row = deferrals.find((d) => d.id === id);
+        if (row) row.status = "expired";
+        return { id, status: "expired" };
+      }),
+      cancelPendingForFolder: vi.fn(async () => 0),
+      countPending: vi.fn(async () =>
+        deferrals.filter((d) => d.status === "pending").length,
+      ),
+    };
+
+    let folderSeq = 0;
+    let nowMs = Date.parse("2026-07-16T12:00:00.000Z");
+    const publicationProcess = vi.fn(async (input: { folderId: string }) => ({
+      kind: "succeeded" as const,
+      folderId: input.folderId,
+      mainMessageId: `msg_${input.folderId}`,
+      threadId: `thr_${input.folderId}`,
+      publication: { id: `pub_${input.folderId}` } as never,
+      attempt: null,
+      channelRole: "VEILLE_PERTINENTE" as const,
+    }));
+
+    const h = createHarness();
+    h.articleRepository.saveNormalizedArticle = vi.fn(async (item) => {
+      const row = articleRow({
+        id: `art_${item.externalId}`,
+        externalId: item.externalId,
+        title: item.title,
+        url: item.url,
+        publishedAt: new Date(String(item.publishedAt)),
+      });
+      return { outcome: "created" as const, article: row as never };
+    });
+    h.matchingProcess.mockImplementation(async () => {
+      folderSeq += 1;
+      return matchingResult("create_dossier", `fld_${folderSeq}`);
+    });
+    h.analysisProcess.mockImplementation(async (input) =>
+      analysisResult({ folderId: input.folderId ?? `fld_${folderSeq}` }),
+    );
+
+    const { createEditorialBurstGuard } = await import("@radar-ia/shared");
+    const burstGuard = createEditorialBurstGuard(5);
+
+    const orchestrator = createPipelineOrchestrator(h.prisma as never, {
+      loadSourceRegistry: async () => ({ sources: [SOURCE_A] }),
+      collector: { collect: vi.fn(async (source) => updatedCollect(source)) },
+      normalizeFeedArticles: vi.fn(() => {
+        if (!ingestOnce) {
+          return { articles: [], rejected: [] };
+        }
+        ingestOnce = false;
+        return { articles: allArticles, rejected: [] };
+      }),
+      lockRepository: h.lockRepository,
+      rawFeedRepository: h.rawFeedRepository,
+      articleRepository: h.articleRepository,
+      folderRepository: h.folderRepository,
+      publicationRepository: h.publicationRepository,
+      publicationDeferralRepository: deferralRepo as never,
+      matchingOrchestrator: { process: h.matchingProcess },
+      analysisOrchestrator: { process: h.analysisProcess },
+      publicationOrchestrator: {
+        process: publicationProcess,
+        resume: h.publicationResume,
+      },
+      isDiscordAvailable: () => true,
+      editorialBurstGuard: burstGuard,
+      editorialMaxPublicationsPerCycle: 5,
+      clock: { now: () => new Date(nowMs) },
+      heartbeatIntervalMs: 60_000,
+      lockTtlMs: 5 * 60_000,
+    });
+
+    const c1 = await orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(c1.publication.published).toBe(5);
+    expect(c1.publication.deferred).toBe(7);
+    expect(publicationProcess).toHaveBeenCalledTimes(5);
+
+    nowMs += 60_000;
+    const c2 = await orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(c2.publication.published).toBe(5);
+    expect(publicationProcess).toHaveBeenCalledTimes(10);
+
+    nowMs += 60_000;
+    const c3 = await orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(c3.publication.published).toBe(2);
+    expect(publicationProcess).toHaveBeenCalledTimes(12);
+
+    nowMs += 60_000;
+    const c4 = await orchestrator.runCycle({ holderId: "w", trigger: "manual" });
+    expect(c4.publication.published).toBe(0);
+    expect(publicationProcess).toHaveBeenCalledTimes(12);
+  });
+
   it("expires a deferred publication that became stale before drain", async () => {
     const staleDeferral = {
       id: "def_stale",
@@ -1788,6 +1958,7 @@ describe("pipeline helpers", () => {
     };
     const deferralRepo = {
       upsertPending: vi.fn(async () => ({ id: "x", status: "pending" })),
+      expireOverdue: vi.fn(async () => 0),
       listDuePending: vi.fn(async () => [staleDeferral]),
       markReleased: vi.fn(async (id: string) => ({ id })),
       markExpired: vi.fn(async (id: string, code?: string) => ({

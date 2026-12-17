@@ -283,6 +283,15 @@ export const envSchema = z.object({
       (value) => value ?? DEFAULT_EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE,
     ),
 
+  /**
+   * Global editorial Discord kill switch. When false: collect/match/analyse
+   * continue, but no new editorial Discord I/O (publish/enrich). Technical
+   * thread repairs are also blocked while disabled (safe redeploy posture).
+   */
+  EDITORIAL_PUBLICATION_ENABLED: booleanEnvSchema
+    .optional()
+    .transform((value) => value ?? true),
+
   /** Stable prefix for the process holder id (no secrets). */
   WORKER_HOLDER_PREFIX: nonEmptyString
     .max(WORKER_HOLDER_PREFIX_MAX_LENGTH, {

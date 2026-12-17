@@ -17,11 +17,14 @@ export type UpsertDeferralInput = {
 
 export type PublicationDeferralRepository = {
   upsertPending(input: UpsertDeferralInput): Promise<PublicationDeferral>;
+  /** Mark pending rows with expiresAt <= now as expired. */
+  expireOverdue(now: Date): Promise<number>;
   listDuePending(now: Date, take?: number): Promise<PublicationDeferral[]>;
   markReleased(id: string): Promise<PublicationDeferral>;
   markExpired(id: string, code?: string): Promise<PublicationDeferral>;
   cancelPendingForFolder(folderId: string): Promise<number>;
-  countPending(): Promise<number>;
+  /** Count still-pending (non-expired) deferrals. */
+  countPending(now?: Date): Promise<number>;
 };
 
 export function createPublicationDeferralRepository(
@@ -38,17 +41,33 @@ export function createPublicationDeferralRepository(
       });
 
       if (existing) {
+        // Never silently replace a newer pending article with an older one.
+        const existingPublished = existing.articlePublishedAt?.getTime() ?? null;
+        const incomingPublished = input.articlePublishedAt?.getTime() ?? null;
+        const keepExistingArticle =
+          existingPublished !== null &&
+          incomingPublished !== null &&
+          incomingPublished < existingPublished;
+
         return prisma.publicationDeferral.update({
           where: { id: existing.id },
           data: {
             reason: input.reason,
-            analysisAttemptId: input.analysisAttemptId ?? existing.analysisAttemptId,
-            triggerArticleId:
-              input.triggerArticleId ?? existing.triggerArticleId,
-            articlePublishedAt:
-              input.articlePublishedAt ?? existing.articlePublishedAt,
+            analysisAttemptId: keepExistingArticle
+              ? existing.analysisAttemptId
+              : (input.analysisAttemptId ?? existing.analysisAttemptId),
+            triggerArticleId: keepExistingArticle
+              ? existing.triggerArticleId
+              : (input.triggerArticleId ?? existing.triggerArticleId),
+            articlePublishedAt: keepExistingArticle
+              ? existing.articlePublishedAt
+              : (input.articlePublishedAt ?? existing.articlePublishedAt),
             nextAttemptAt: input.nextAttemptAt,
-            expiresAt: input.expiresAt,
+            // Extend expiry on re-defer so legitimate items stay eligible.
+            expiresAt:
+              input.expiresAt.getTime() > existing.expiresAt.getTime()
+                ? input.expiresAt
+                : existing.expiresAt,
             lastDecisionCode:
               input.lastDecisionCode ?? existing.lastDecisionCode,
             attempts: existing.attempts + 1,
@@ -73,14 +92,29 @@ export function createPublicationDeferralRepository(
       });
     },
 
+    async expireOverdue(now) {
+      const result = await prisma.publicationDeferral.updateMany({
+        where: {
+          status: "pending",
+          expiresAt: { lte: now },
+        },
+        data: {
+          status: "expired",
+          lastDecisionCode: "deferral_ttl_expired",
+        },
+      });
+      return result.count;
+    },
+
     async listDuePending(now, take = 50) {
+      await this.expireOverdue(now);
       return prisma.publicationDeferral.findMany({
         where: {
           status: "pending",
           nextAttemptAt: { lte: now },
           expiresAt: { gt: now },
         },
-        orderBy: { nextAttemptAt: "asc" },
+        orderBy: [{ nextAttemptAt: "asc" }, { createdAt: "asc" }],
         take,
       });
     },
@@ -110,8 +144,16 @@ export function createPublicationDeferralRepository(
       return result.count;
     },
 
-    async countPending() {
-      return prisma.publicationDeferral.count({ where: { status: "pending" } });
+    async countPending(now) {
+      if (now !== undefined) {
+        await this.expireOverdue(now);
+      }
+      return prisma.publicationDeferral.count({
+        where: {
+          status: "pending",
+          ...(now !== undefined ? { expiresAt: { gt: now } } : {}),
+        },
+      });
     },
   };
 }

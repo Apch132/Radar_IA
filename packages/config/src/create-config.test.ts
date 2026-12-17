@@ -41,6 +41,7 @@ describe("createConfig", () => {
     expect(config.editorial.freshnessMaxAgeMs).toBe(168 * 60 * 60_000);
     expect(config.editorial.missingDatePolicy).toBe("reject");
     expect(config.editorial.maxPublicationsPerCycle).toBe(5);
+    expect(config.editorial.publicationEnabled).toBe(true);
   });
 
   it("parses worker and sources overrides", () => {
@@ -56,6 +57,7 @@ describe("createConfig", () => {
       EDITORIAL_FRESHNESS_MAX_AGE_HOURS: "72",
       EDITORIAL_MISSING_DATE_POLICY: "allow",
       EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE: "10",
+      EDITORIAL_PUBLICATION_ENABLED: "false",
     });
     expect(config.sources.registryPath).toBe(
       resolve(findMonorepoRoot(), "config/alt.json"),
@@ -69,6 +71,7 @@ describe("createConfig", () => {
     expect(config.editorial.freshnessMaxAgeMs).toBe(72 * 60 * 60_000);
     expect(config.editorial.missingDatePolicy).toBe("allow");
     expect(config.editorial.maxPublicationsPerCycle).toBe(10);
+    expect(config.editorial.publicationEnabled).toBe(false);
   });
 
   it("resolves SOURCES_REGISTRY_PATH from monorepo root even when cwd is apps/bot", () => {

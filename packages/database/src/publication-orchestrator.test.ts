@@ -307,6 +307,19 @@ function createHarness(
         executionLeaseExpiresAt: new Date(Date.now() + leaseMs),
       }),
     ),
+    markDiscordSendObserved: vi.fn(async ({ attemptId, discordMessageId, discordThreadId }) =>
+      attempt({
+        id: attemptId,
+        status: "uncertain",
+        discordMessageId: discordMessageId ?? null,
+        discordThreadId: discordThreadId ?? null,
+        errorCode: "persist_failed",
+        retryable: true,
+      }),
+    ),
+    listUncertainAttempts: vi.fn(async () => []),
+    claimUncertainReconcile: vi.fn(async () => null),
+    countSuccessfulEditorialEmissionsSince: vi.fn(async () => 0),
     clearExecutionLease: vi.fn(async ({ attemptId }) =>
       attempt({ id: attemptId, status: "reserved", executionHolderId: null }),
     ),
@@ -800,7 +813,7 @@ describe("createPublicationOrchestrator", () => {
     expect(h.discord.sendMainMessage).not.toHaveBeenCalled();
   });
 
-  it("crash window: Discord send OK but persist fails → partial + lease kept", async () => {
+  it("crash window: Discord send OK but persist fails → uncertain + no re-send lease clear", async () => {
     const h = createHarness({
       publicationRepo: {
         recordMainPublicationSuccess: vi.fn(async () => {
@@ -817,7 +830,34 @@ describe("createPublicationOrchestrator", () => {
     expect(result.errorCode).toBe("persist_failed");
     expect(result.retryable).toBe(true);
     expect(h.discord.sendMainMessage).toHaveBeenCalledOnce();
+    expect(h.publicationRepository.markDiscordSendObserved).toHaveBeenCalledWith(
+      expect.objectContaining({ discordMessageId: "msg_1" }),
+    );
     // Lease must not be cleared — blocks concurrent re-send of the same main message.
     expect(h.publicationRepository.clearExecutionLease).not.toHaveBeenCalled();
+
+    // Second process with same holder must not claim a reserved send again once uncertain.
+    h.publicationRepository.reservePublish = vi.fn(async () => ({
+      kind: "idempotent_hit" as const,
+      publication: publication({
+        status: "pending",
+        channelId: null,
+        mainMessageId: null,
+      }),
+      attempt: attempt({
+        status: "uncertain",
+        discordMessageId: "msg_1",
+        errorCode: "persist_failed",
+        retryable: true,
+      }),
+      reason: "already_reserved" as const,
+    }));
+    h.publicationRepository.claimUncertainReconcile = vi.fn(async () => null);
+    const second = await h.orchestrator.process(publishInput());
+    expect(second.kind).toBe("skipped");
+    if (second.kind === "skipped") {
+      expect(second.reason).toBe("needs_reconcile");
+    }
+    expect(h.discord.sendMainMessage).toHaveBeenCalledOnce();
   });
 });

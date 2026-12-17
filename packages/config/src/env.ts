@@ -79,6 +79,11 @@ export interface EditorialSafetyConfig {
   readonly freshnessMaxAgeMs: number;
   readonly missingDatePolicy: "reject" | "allow";
   readonly maxPublicationsPerCycle: number;
+  /**
+   * When false, block all editorial Discord I/O (publish/enrich/resume).
+   * Collect / match / analyse continue; legitimate items stay deferred.
+   */
+  readonly publicationEnabled: boolean;
 }
 
 /**
@@ -196,6 +201,7 @@ function toConfig(parsed: ParsedEnv): Config {
         parsed.EDITORIAL_FRESHNESS_MAX_AGE_HOURS * 60 * 60_000,
       missingDatePolicy: parsed.EDITORIAL_MISSING_DATE_POLICY,
       maxPublicationsPerCycle: parsed.EDITORIAL_MAX_PUBLICATIONS_PER_CYCLE,
+      publicationEnabled: parsed.EDITORIAL_PUBLICATION_ENABLED,
     },
   });
 }

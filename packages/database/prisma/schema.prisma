@@ -308,8 +308,11 @@ enum PublicationOperationKind {
 }
 
 /// Statut d'une tentative de publication (gel 008.1A §4.2).
+/// `uncertain` = Discord a accepté l'envoi mais la persistance FolderPublication
+/// n'est pas confirmée — interdit tout renvoi aveugle ; réconciliation seule.
 enum PublicationAttemptStatus {
   reserved
+  uncertain
   succeeded
   failed
   skipped

@@ -1,7 +1,11 @@
 /**
  * Central deterministic editorial gate for Discord publication.
  * Invoked at the last common step before Discord I/O so no caller
- * (pipeline, catch-up, admin) can bypass freshness / burst rules.
+ * (pipeline, catch-up, admin) can bypass freshness / burst / kill-switch rules.
+ *
+ * Freshness is always evaluated on the *trigger* article that caused the
+ * editorial operation — never on an arbitrary caller-supplied date, and never
+ * on a stale primary when enriching with a recent article (or the reverse).
  *
  * Technical repairs (resume of an already-sent main message → create_thread)
  * are exempt from freshness — they do not emit new editorial content.
@@ -23,25 +27,31 @@ export type EditorialPublicationOperation =
 
 export type EditorialGateRejectCode =
   | FreshnessDecisionCode
-  | "editorial_burst_suspended";
+  | "editorial_burst_suspended"
+  | "publication_disabled"
+  | "trigger_article_missing"
+  | "trigger_article_not_in_folder";
 
 export type EditorialGateResult =
   | {
       readonly action: "allow";
       readonly usefulDate: Date | null;
-      readonly primaryArticleId: string | null;
+      readonly triggerArticleId: string | null;
     }
   | {
       readonly action: "reject";
-      readonly code: Exclude<FreshnessDecisionCode, "freshness_ok">;
+      readonly code: Exclude<
+        EditorialGateRejectCode,
+        "editorial_burst_suspended" | "publication_disabled"
+      >;
       readonly usefulDate: Date | null;
-      readonly primaryArticleId: string | null;
+      readonly triggerArticleId: string | null;
     }
   | {
       readonly action: "defer";
-      readonly code: "editorial_burst_suspended";
+      readonly code: "editorial_burst_suspended" | "publication_disabled";
       readonly usefulDate: Date | null;
-      readonly primaryArticleId: string | null;
+      readonly triggerArticleId: string | null;
     };
 
 export type EditorialGateConfig = {
@@ -50,6 +60,12 @@ export type EditorialGateConfig = {
   readonly now?: () => Date;
   /** In-memory burst state for the current process/cycle. Optional. */
   readonly burstGuard?: EditorialBurstGuardState;
+  /**
+   * Global kill switch. When false, defer (do not permanently reject)
+   * all new editorial Discord I/O. Technical resume is also deferred while
+   * disabled (safe redeploy posture).
+   */
+  readonly publicationEnabled?: boolean;
 };
 
 export type FolderArticleDateRow = {
@@ -61,7 +77,8 @@ export type FolderArticleDateRow = {
 };
 
 /**
- * Pick the primary article for freshness: role=primary first, else earliest attach.
+ * Pick the primary article for publish fallback when no trigger id is given.
+ * Prefer role=primary, else earliest attach.
  */
 export function selectPrimaryArticleForFreshness(
   memberships: readonly FolderArticleDateRow[],
@@ -76,6 +93,44 @@ export function selectPrimaryArticleForFreshness(
   return [...memberships].sort(
     (a, b) => a.attachedAt.getTime() - b.attachedAt.getTime(),
   )[0]!;
+}
+
+/**
+ * Resolve the article that must prove freshness for this operation.
+ */
+export function selectTriggerArticleForFreshness(
+  memberships: readonly FolderArticleDateRow[],
+  triggerArticleId: string | null | undefined,
+  operation: EditorialPublicationOperation,
+):
+  | { readonly ok: true; readonly article: FolderArticleDateRow | null }
+  | {
+      readonly ok: false;
+      readonly code: "trigger_article_missing" | "trigger_article_not_in_folder";
+    } {
+  if (operation === "resume_thread") {
+    return { ok: true, article: selectPrimaryArticleForFreshness(memberships) };
+  }
+
+  if (triggerArticleId !== undefined && triggerArticleId !== null) {
+    const trimmed = triggerArticleId.trim();
+    if (trimmed.length === 0) {
+      return { ok: false, code: "trigger_article_missing" };
+    }
+    const match = memberships.find((m) => m.articleId === trimmed);
+    if (!match) {
+      return { ok: false, code: "trigger_article_not_in_folder" };
+    }
+    return { ok: true, article: match };
+  }
+
+  // Enrichment without an explicit trigger is unsafe — refuse.
+  if (operation === "enrich") {
+    return { ok: false, code: "trigger_article_missing" };
+  }
+
+  // Publish without trigger: fall back to primary membership.
+  return { ok: true, article: selectPrimaryArticleForFreshness(memberships) };
 }
 
 export async function loadFolderArticleDates(
@@ -113,23 +168,50 @@ export async function loadFolderArticleDates(
 export function evaluateEditorialPublicationGate(input: {
   readonly operation: EditorialPublicationOperation;
   readonly memberships: readonly FolderArticleDateRow[];
+  readonly triggerArticleId?: string | null;
   readonly config: EditorialGateConfig;
 }): EditorialGateResult {
   const now = input.config.now?.() ?? new Date();
-  const primary = selectPrimaryArticleForFreshness(input.memberships);
+  const selected = selectTriggerArticleForFreshness(
+    input.memberships,
+    input.triggerArticleId,
+    input.operation,
+  );
+
+  if (!selected.ok) {
+    return {
+      action: "reject",
+      code: selected.code,
+      usefulDate: null,
+      triggerArticleId: input.triggerArticleId ?? null,
+    };
+  }
+
+  const trigger = selected.article;
+  const triggerId = trigger?.articleId ?? null;
+
+  // Kill switch — defer (not permanent reject) so items stay eligible later.
+  if (input.config.publicationEnabled === false) {
+    return {
+      action: "defer",
+      code: "publication_disabled",
+      usefulDate: trigger?.publishedAt ?? null,
+      triggerArticleId: triggerId,
+    };
+  }
 
   // Technical repair of an already-sent main message — no new editorial content.
   if (input.operation === "resume_thread") {
     return {
       action: "allow",
-      usefulDate: primary?.publishedAt ?? null,
-      primaryArticleId: primary?.articleId ?? null,
+      usefulDate: trigger?.publishedAt ?? null,
+      triggerArticleId: triggerId,
     };
   }
 
   const freshness = evaluateArticleFreshness({
-    publishedAt: primary?.publishedAt ?? null,
-    feedUpdatedAt: primary?.updatedAt ?? null,
+    publishedAt: trigger?.publishedAt ?? null,
+    feedUpdatedAt: trigger?.updatedAt ?? null,
     now,
     maxAgeMs: input.config.freshnessMaxAgeMs,
     missingDatePolicy: input.config.missingDatePolicy,
@@ -140,7 +222,7 @@ export function evaluateEditorialPublicationGate(input: {
       action: "reject",
       code: freshness.code as Exclude<FreshnessDecisionCode, "freshness_ok">,
       usefulDate: freshness.effectiveDate,
-      primaryArticleId: primary?.articleId ?? null,
+      triggerArticleId: triggerId,
     };
   }
 
@@ -151,7 +233,7 @@ export function evaluateEditorialPublicationGate(input: {
         action: "defer",
         code: "editorial_burst_suspended",
         usefulDate: freshness.effectiveDate,
-        primaryArticleId: primary?.articleId ?? null,
+        triggerArticleId: triggerId,
       };
     }
   }
@@ -159,7 +241,7 @@ export function evaluateEditorialPublicationGate(input: {
   return {
     action: "allow",
     usefulDate: freshness.effectiveDate,
-    primaryArticleId: primary?.articleId ?? null,
+    triggerArticleId: triggerId,
   };
 }
 
@@ -177,11 +259,13 @@ export async function evaluateEditorialGateForFolder(
   folderId: string,
   operation: EditorialPublicationOperation,
   config: EditorialGateConfig,
+  triggerArticleId?: string | null,
 ): Promise<EditorialGateResult> {
   const memberships = await loadFolderArticleDates(prisma, folderId);
   return evaluateEditorialPublicationGate({
     operation,
     memberships,
+    triggerArticleId,
     config,
   });
 }

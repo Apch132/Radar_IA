@@ -115,8 +115,9 @@ export function buildPipelineRuntime(
       executionHolderId: `worker-pub:${process.pid}`,
       editorialFreshnessMaxAgeMs: config.editorial.freshnessMaxAgeMs,
       editorialMissingDatePolicy: config.editorial.missingDatePolicy,
-      // Burst cap is owned by the pipeline cycle (early check + drain).
-      // Do not share the same guard here — that would double-count successes.
+      editorialPublicationEnabled: config.editorial.publicationEnabled,
+      // Burst budget is owned exclusively by PipelineOrchestrator (reset +
+      // record per cycle). Do not inject here — avoids double-counting.
       enforceEditorialGate: true,
       logger,
     });
@@ -153,7 +154,9 @@ export function buildPipelineRuntime(
     editorialFreshnessMaxAgeMs: config.editorial.freshnessMaxAgeMs,
     editorialMissingDatePolicy: config.editorial.missingDatePolicy,
     editorialMaxPublicationsPerCycle: config.editorial.maxPublicationsPerCycle,
+    editorialPublicationEnabled: config.editorial.publicationEnabled,
     editorialBurstGuard,
+    editorialBurstSeedWindowMs: config.worker.cycleIntervalMs,
     logger: {
       warn: (message, detail) => logger.warn(message, detail),
       info: (message, detail) => logger.info(message, detail),

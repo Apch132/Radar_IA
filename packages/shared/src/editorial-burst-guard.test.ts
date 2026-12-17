@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   createEditorialBurstGuard,
   evaluateBurstGuard,
+  resetEditorialBurstGuard,
+  seedEditorialBurstGuard,
   tryConsumeBurstSlot,
 } from "./editorial-burst-guard.js";
 
@@ -31,5 +33,23 @@ describe("editorial burst guard", () => {
     tryConsumeBurstSlot(state);
     tryConsumeBurstSlot(state);
     expect(state.publicationsThisCycle).toBe(1);
+  });
+
+  it("resets the budget so a later cycle can publish again", () => {
+    const state = createEditorialBurstGuard(2);
+    tryConsumeBurstSlot(state);
+    tryConsumeBurstSlot(state);
+    expect(evaluateBurstGuard(state).ok).toBe(false);
+    resetEditorialBurstGuard(state);
+    expect(state.publicationsThisCycle).toBe(0);
+    expect(state.suspended).toBe(false);
+    expect(tryConsumeBurstSlot(state).ok).toBe(true);
+  });
+
+  it("seeds from durable recent activity to survive restarts", () => {
+    const state = createEditorialBurstGuard(5);
+    seedEditorialBurstGuard(state, 5);
+    expect(evaluateBurstGuard(state).ok).toBe(false);
+    expect(state.publicationsThisCycle).toBe(5);
   });
 });

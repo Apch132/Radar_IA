@@ -104,6 +104,8 @@ export {
   createEditorialBurstGuard,
   evaluateBurstGuard,
   recordSuccessfulPublication,
+  resetEditorialBurstGuard,
+  seedEditorialBurstGuard,
   tryConsumeBurstSlot,
   type BurstGuardDecision,
   type BurstGuardDecisionCode,

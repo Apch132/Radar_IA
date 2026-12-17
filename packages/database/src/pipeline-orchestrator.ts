@@ -8,6 +8,8 @@ import {
   evaluateBurstGuard,
   extractEventFingerprint,
   recordSuccessfulPublication,
+  resetEditorialBurstGuard,
+  seedEditorialBurstGuard,
   type EditorialBurstGuardState,
   type FreshnessMissingDatePolicy,
   type MatchingArticleInput,
@@ -115,11 +117,21 @@ export interface PipelineOrchestratorOptions {
   editorialMissingDatePolicy?: FreshnessMissingDatePolicy;
   /** Cap Discord publish+enrich actions per cycle. */
   editorialMaxPublicationsPerCycle?: number;
-  /** Shared burst guard (optional — created if omitted). */
+  /** Shared burst guard (optional — created if omitted). Reset every cycle. */
   editorialBurstGuard?: EditorialBurstGuardState;
   publicationDeferralRepository?: PublicationDeferralRepository;
   /** How long a burst/discord deferral remains eligible (ms). Default 7 days. */
   editorialDeferralTtlMs?: number;
+  /**
+   * Global editorial Discord kill switch. When false, defer Discord I/O
+   * (do not permanently reject). Default true.
+   */
+  editorialPublicationEnabled?: boolean;
+  /**
+   * Window used to seed the burst budget from durable DB successes after restart.
+   * Defaults to 15 minutes.
+   */
+  editorialBurstSeedWindowMs?: number;
   logger?: PipelineLogger;
   /** Optional heartbeat scheduler (defaults to setInterval). */
   setHeartbeatInterval?: (
@@ -336,6 +348,7 @@ export async function loadMatchingCandidateFolders(
 function analysisToPublicationInput(
   analysis: import("./analysis-orchestration-types.js").AnalysisOrchestrationResult,
   usefulDate?: Date,
+  triggerArticleId?: string | null,
 ): PublicationOrchestrationInput | null {
   if (analysis.folderId === null || analysis.publicationDecision === null) {
     return null;
@@ -377,6 +390,7 @@ function analysisToPublicationInput(
     validatedContent,
     sources: [],
     newFacts,
+    triggerArticleId: triggerArticleId ?? null,
     newSources: [],
     decisionMethod,
     ...(usefulDate !== undefined ? { usefulDate } : {}),
@@ -561,7 +575,12 @@ export function createPipelineOrchestrator(
     const burstGuard: EditorialBurstGuardState =
       options.editorialBurstGuard ??
       createEditorialBurstGuard(maxPublicationsPerCycle);
+    // Critical: long-lived orchestrator instances must reset every true cycle.
+    resetEditorialBurstGuard(burstGuard);
     const errors: PipelineNormalizedError[] = [];
+    const publicationEnabled = options.editorialPublicationEnabled !== false;
+    const burstSeedWindowMs =
+      options.editorialBurstSeedWindowMs ?? 15 * 60_000;
 
     let degraded = false;
     let rejectionCode: PipelineCycleRejectionCode | null = null;
@@ -654,6 +673,39 @@ export function createPipelineOrchestrator(
       lockStolen = acquire.stolen;
       runId = acquire.run.id;
       holderId = input.holderId;
+
+      // Restart-safe seed: recent durable emissions consume the cycle budget.
+      try {
+        const since = new Date(startedAt.getTime() - burstSeedWindowMs);
+        const recent =
+          await publicationRepository.countSuccessfulEditorialEmissionsSince(
+            since,
+          );
+        seedEditorialBurstGuard(burstGuard, recent);
+        if (recent > 0) {
+          logger?.info?.("editorial.burst_seeded", {
+            event: "editorial.burst_seeded",
+            recentSuccessfulPublications: recent,
+            publicationsThisCycle: burstGuard.publicationsThisCycle,
+            maxPublicationsPerCycle: burstGuard.maxPublicationsPerCycle,
+            publicationEnabled,
+          });
+        }
+      } catch (error) {
+        logger?.warn("editorial.burst_seed_failed", {
+          event: "editorial.burst_seed_failed",
+          message:
+            error instanceof Error ? error.message.slice(0, 160) : "seed failed",
+        });
+      }
+
+      if (!publicationEnabled) {
+        logger?.info?.("editorial.publication_disabled", {
+          event: "editorial.publication_disabled",
+          message:
+            "EDITORIAL_PUBLICATION_ENABLED=false — Discord editorial I/O deferred",
+        });
+      }
 
       heartbeat = scheduleHeartbeat(() => {
         void (async () => {
@@ -1267,6 +1319,9 @@ export function createPipelineOrchestrator(
     }): Promise<void> {
       const now = clock.now();
       try {
+        // Schedule for a *later* cycle — same-cycle drain must not re-emit
+        // items we just deferred under the burst cap.
+        const nextAttemptAt = new Date(Math.max(now.getTime(), startedAt.getTime()) + 1_000);
         await deferralRepository.upsertPending({
           folderId: input.folderId,
           kind: input.kind,
@@ -1274,7 +1329,7 @@ export function createPipelineOrchestrator(
           analysisAttemptId: input.analysisAttemptId,
           triggerArticleId: input.article.id,
           articlePublishedAt: input.article.publishedAt,
-          nextAttemptAt: now,
+          nextAttemptAt,
           expiresAt: new Date(now.getTime() + deferralTtlMs),
           lastDecisionCode: input.decisionCode,
         });
@@ -1293,13 +1348,35 @@ export function createPipelineOrchestrator(
       article: NormalizedArticle,
     ): Promise<void> {
       const usefulDate = article.publishedAt ?? undefined;
-      const pubInput = analysisToPublicationInput(analysisResult, usefulDate);
+      const pubInput = analysisToPublicationInput(
+        analysisResult,
+        usefulDate,
+        article.id,
+      );
       if (pubInput === null) {
         return;
       }
 
       const kind =
         pubInput.decision === "enrich_thread_only" ? "enrich" : "publish";
+
+      if (!publicationEnabled) {
+        publication.deferred += 1;
+        await persistDeferral({
+          folderId: pubInput.folderId,
+          kind,
+          reason: "publication_disabled",
+          analysisAttemptId: pubInput.analysisAttemptId,
+          article,
+          decisionCode: "publication_disabled",
+        });
+        logger?.info?.("editorial.publication_disabled", {
+          event: "editorial.publication_disabled",
+          folderId: pubInput.folderId,
+          articleId: article.id,
+        });
+        return;
+      }
 
       // Early burst check: persist deferral without Discord call.
       const burst = evaluateBurstGuard(burstGuard);
@@ -1371,17 +1448,28 @@ export function createPipelineOrchestrator(
           if (result.reason === "freshness_rejected") {
             publication.blocked += 1;
             editorial.freshnessRejected += 1;
-          } else if (result.reason === "burst_deferred") {
+          } else if (
+            result.reason === "burst_deferred" ||
+            result.reason === "publication_disabled"
+          ) {
             publication.blocked += 1;
             publication.deferred += 1;
-            editorial.burstBlocked += 1;
+            if (result.reason === "burst_deferred") {
+              editorial.burstBlocked += 1;
+            }
             await persistDeferral({
               folderId: pubInput.folderId,
               kind,
-              reason: "editorial_burst_suspended",
+              reason:
+                result.reason === "publication_disabled"
+                  ? "publication_disabled"
+                  : "editorial_burst_suspended",
               analysisAttemptId: pubInput.analysisAttemptId,
               article,
-              decisionCode: "editorial_burst_suspended",
+              decisionCode:
+                result.reason === "publication_disabled"
+                  ? "publication_disabled"
+                  : "editorial_burst_suspended",
             });
           }
         } else if (result.kind === "succeeded" || result.kind === "enriched") {
@@ -1406,15 +1494,49 @@ export function createPipelineOrchestrator(
       if (publicationOrchestrator === undefined) {
         return;
       }
+      if (!publicationEnabled) {
+        return;
+      }
       const discordOk = await resolveDiscordAvailable();
       if (!discordOk) {
         return;
       }
 
       const now = clock.now();
+      // Always transition overdue pending → expired before counting/listing.
+      try {
+        const expiredCount = await deferralRepository.expireOverdue(now);
+        if (expiredCount > 0) {
+          logger?.info?.("editorial.deferral_ttl_expired", {
+            event: "editorial.deferral_ttl_expired",
+            expiredCount,
+          });
+        }
+      } catch (error) {
+        logger?.warn("editorial.deferral_expire_failed", {
+          event: "editorial.deferral_expire_failed",
+          message:
+            error instanceof Error
+              ? error.message.slice(0, 160)
+              : "expire failed",
+        });
+      }
+
+      // Drain uses whatever budget remains after new articles in this cycle.
+      // New items get first dibs in maybePublish; deferred items are never
+      // starved across cycles because the burst budget resets every cycle.
+      const remainingBudget = Math.max(
+        0,
+        maxPublicationsPerCycle - burstGuard.publicationsThisCycle,
+      );
+      if (remainingBudget === 0) {
+        editorial.backlogRemainingEstimate =
+          await deferralRepository.countPending(now).catch(() => 0);
+        return;
+      }
       let due: Awaited<ReturnType<PublicationDeferralRepository["listDuePending"]>>;
       try {
-        due = await deferralRepository.listDuePending(now, maxPublicationsPerCycle);
+        due = await deferralRepository.listDuePending(now, remainingBudget);
       } catch (error) {
         logger?.warn("editorial.deferral_list_failed", {
           event: "editorial.deferral_list_failed",
@@ -1433,7 +1555,7 @@ export function createPipelineOrchestrator(
           continue;
         }
 
-        // Re-check freshness on the deferred article before Discord.
+        // Re-check freshness on the deferred *trigger* article before Discord.
         const freshness = evaluateArticleFreshness({
           publishedAt: deferral.articlePublishedAt,
           now,
@@ -1551,6 +1673,7 @@ export function createPipelineOrchestrator(
                   }
                 : null,
             usefulDate: deferral.articlePublishedAt ?? undefined,
+            triggerArticleId: deferral.triggerArticleId,
             decisionMethod:
               attemptRow.proposalOrigin === "deterministic_fallback"
                 ? "deterministic_fallback"
@@ -1593,13 +1716,16 @@ export function createPipelineOrchestrator(
 
       try {
         editorial.backlogRemainingEstimate =
-          await deferralRepository.countPending();
+          await deferralRepository.countPending(now);
       } catch {
         // best-effort
       }
     }
 
     async function resumePublications(): Promise<void> {
+      if (!publicationEnabled) {
+        return;
+      }
       let needing: FolderPublicationRecord[];
       try {
         needing = await publicationRepository.listPublicationsNeedingResume();

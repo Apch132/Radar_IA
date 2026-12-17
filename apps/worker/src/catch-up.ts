@@ -251,6 +251,7 @@ async function buildDefaultReanalyze(
       executionHolderId: `catch-up:${process.pid}`,
       editorialFreshnessMaxAgeMs: cfg.editorial.freshnessMaxAgeMs,
       editorialMissingDatePolicy: cfg.editorial.missingDatePolicy,
+      editorialPublicationEnabled: cfg.editorial.publicationEnabled,
       enforceEditorialGate: true,
     });
   }
@@ -271,12 +272,21 @@ async function buildDefaultReanalyze(
         (result.publicationDecision === "publish" ||
           result.publicationDecision === "enrich_thread_only")
       ) {
+        const triggerArticleId =
+          (
+            await prisma.newsFolderArticle.findFirst({
+              where: { folderId },
+              orderBy: { attachedAt: "desc" },
+              select: { articleId: true },
+            })
+          )?.articleId ?? null;
         await publicationOrchestrator.process({
           folderId,
           decision: result.publicationDecision,
           analysisAttemptId: result.attemptId,
           channelHint: result.channelHint,
           aggregateFingerprint: result.aggregateFingerprint,
+          triggerArticleId,
           validatedContent: result.analysis?.proposal
             ? {
                 summary: result.analysis.proposal.summary,
